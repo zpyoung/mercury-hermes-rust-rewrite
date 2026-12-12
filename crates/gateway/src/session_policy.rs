@@ -44,6 +44,51 @@ impl ExecutionPolicyMode {
     }
 }
 
+/// The secret a managed host presents to the control socket. A process the
+/// model starts runs as the same OS user and can reach that socket, so in
+/// required mode the socket grants no authority without this key.
+#[derive(Clone)]
+pub struct HostKey(String);
+
+impl HostKey {
+    /// Accept 32 to 512 visible ASCII characters.
+    pub fn new(secret: impl Into<String>) -> Result<Self> {
+        let secret = secret.into();
+        anyhow::ensure!(
+            (32..=512).contains(&secret.len()) && secret.bytes().all(|byte| byte.is_ascii_graphic()),
+            "A host key must be 32 to 512 visible ASCII characters"
+        );
+        Ok(Self(secret))
+    }
+
+    /// Read the key from the first line of standard input, then stop reading it.
+    pub fn from_stdin() -> Result<Self> {
+        let mut line = String::new();
+        std::io::stdin().read_line(&mut line).context("Could not read the host key from standard input")?;
+        Self::new(line.trim_end_matches(['\r', '\n']))
+    }
+
+    pub(crate) fn matches(&self, presented: &str) -> bool {
+        same_secret(&self.0, presented)
+    }
+
+    pub(crate) fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for HostKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("HostKey(..)")
+    }
+}
+
+/// Control-socket verbs that hand out authority: tickets, the gateway token and provider changes.
+pub(crate) fn control_needs_host_key(verb: &str) -> bool {
+    matches!(verb, "session-ticket" | "rust.scoped-session-ticket" | "rust.peer-session-ticket"
+        | "rust.hosted-room-ticket" | "rust.local-token" | "rust.configure-provider")
+}
+
 /// Methods of the extension, advertised only where the caller may use them.
 pub(crate) const METHODS: &[&str] = &["session.policy.bind", "session.policy.get", "session.policy.revoke"];
 
@@ -126,9 +171,10 @@ impl Shared {
         self.turn_policy(session).map(|_| ()).map_err(refusal)
     }
 
-    /// What `runtime.describe` says about the extension.
+    /// The `runtime.describe` `authorization` member.
     pub(crate) fn policy_description(&self) -> Value {
-        json!({"extension":policy::EXTENSION,"version":policy::VERSION,"mode":self.execution_policy.name(),"methods":METHODS})
+        json!({"contract":policy::EXTENSION,"supported_versions":[policy::VERSION],
+            "required":self.execution_policy == ExecutionPolicyMode::Required,"methods":METHODS})
     }
 
     /// The session metadata summary, present only while a binding exists.
@@ -191,6 +237,12 @@ impl Shared {
         }
         if parsed.gateway_generation != self.authority_epoch {
             return Err(RpcError::new(4009, "stale_generation", "The policy was issued for another gateway generation"));
+        }
+        // A managed host pins every MCP definition before it can run, not only after it changes.
+        if self.execution_policy == ExecutionPolicyMode::Required
+            && parsed.tools.iter().any(|grant| grant.source.starts_with("mcp:") && grant.schema_digest.is_none())
+        {
+            return Err(RpcError::new(4000, "schema_digest_required", "Required mode needs a schema_digest for every MCP grant"));
         }
         if let Some(current) = self.policies.current(sid) {
             let bound = current.policy();

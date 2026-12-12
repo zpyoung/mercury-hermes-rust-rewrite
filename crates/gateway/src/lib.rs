@@ -51,7 +51,7 @@ mod plugin_updates;
 mod scheduler;
 mod session_loop;
 mod session_policy;
-pub use session_policy::ExecutionPolicyMode;
+pub use session_policy::{ExecutionPolicyMode, HostKey};
 mod catalog;
 mod drain;
 mod host;
@@ -219,6 +219,8 @@ pub struct GatewayConfig {
     /// Whether turns need a host-issued execution policy. `HERMES_GATEWAY_EXECUTION_POLICY=required`
     /// raises this at start; nothing lowers it.
     pub execution_policy: ExecutionPolicyMode,
+    /// The key the host presents to the control socket. Required mode refuses to start without one.
+    pub host_key: Option<HostKey>,
     #[cfg(any(test, feature = "test-support"))]
     telegram_transport: Option<Arc<dyn hermes_telegram::Transport>>,
     #[cfg(test)]
@@ -240,11 +242,20 @@ impl GatewayConfig {
             teams_plugin: None,
             messaging_audio: None,
             execution_policy: ExecutionPolicyMode::Optional,
+            host_key: None,
             #[cfg(any(test, feature = "test-support"))]
             telegram_transport: None,
             #[cfg(test)]
             oauth_fixture: None,
         }
+    }
+
+    /// Run no turn without an active host-issued policy, and grant control-socket
+    /// authority only to the holder of `host_key`. Nothing at runtime relaxes this.
+    pub fn require_execution_policy(&mut self, host_key: HostKey) -> &mut Self {
+        self.execution_policy = ExecutionPolicyMode::Required;
+        self.host_key = Some(host_key);
+        self
     }
 }
 
@@ -512,6 +523,10 @@ impl Gateway {
             None => telegram_host::Host::new(library.root(), shutdown.clone()),
         };
         let execution_policy = config.execution_policy.effective()?;
+        ensure!(
+            execution_policy == ExecutionPolicyMode::Optional || config.host_key.is_some(),
+            "Required execution policy needs a host key (--host-key-stdin)"
+        );
         let authority_epoch = owner::advance_authority_epoch(library.root())?;
         let provider = Arc::new(StdMutex::new(provider::ProviderState {
             config: provider_config.clone(),
@@ -523,6 +538,7 @@ impl Gateway {
             _signal_profile_release: profile_released.clone().drop_guard(),
             authority_epoch,
             execution_policy,
+            host_key: config.host_key.take(),
             policies: session_policy::Policies::default(),
             hosted_rooms: config.hosted_rooms,
             profile_id,
@@ -739,6 +755,7 @@ struct ListFilter {
 struct Shared {
     authority_epoch: u64,
     execution_policy: ExecutionPolicyMode,
+    host_key: Option<HostKey>,
     policies: session_policy::Policies,
     hosted_rooms: bool,
     profile_id: String,
@@ -1798,7 +1815,7 @@ impl Shared {
             "gateway.ping" => Ok(json!({"ok":true})),
             "runtime.describe" => {
                 let mut result = json!({"instance_id":self.instance_id,"profile_id":self.profile_id,"authority_epoch":self.authority_epoch,"capabilities":RUNTIME_CAPABILITIES,"skin":{}});
-                result["execution_policy"] = self.policy_description();
+                result["authorization"] = self.policy_description();
                 result["hosted_room_execution"] = json!(self.can_execute_hosted_rooms(peer).await);
                 if !peer.scoped() {
                     result["session_create"] = json!({"sources":["cli","tui","gui","acp","tool","oneshot"],"parameters":["request_id","source","cwd","model","provider","title","cols"]});

@@ -99,6 +99,7 @@ pub struct OwnerConnection {
     instance: String,
     authority_epoch: u64,
     native: bool,
+    host_key: Option<crate::HostKey>,
 }
 
 /// A one-use native credential for a delegated session actor.
@@ -135,7 +136,16 @@ impl OwnerConnection {
         format!("{}{}", self.origin, self.mount)
     }
 
-    async fn request(&self, verb: &str, params: Value) -> Result<Value> {
+    /// Present this key on every control request, as a managed host must.
+    pub fn with_host_key(mut self, key: crate::HostKey) -> Self {
+        self.host_key = Some(key);
+        self
+    }
+
+    async fn request(&self, verb: &str, mut params: Value) -> Result<Value> {
+        if let Some(key) = &self.host_key && let Some(fields) = params.as_object_mut() {
+            fields.insert("host_key".into(), json!(key.expose()));
+        }
         query(&self.control_home, verb, params)
             .await?
             .context("The gateway has exited")
@@ -447,6 +457,7 @@ async fn resolve(home: &Path, selected: &str, parent: bool) -> Result<Option<Own
         instance,
         authority_epoch,
         native: endpoint["implementation"] == "hermes-rust",
+        host_key: None,
     }))
 }
 
@@ -613,7 +624,12 @@ async fn serve_control(
 async fn control_reply(req: &Value, home: &str, shared: &Arc<Shared>) -> (Value, bool) {
     let id = &req["id"];
     let instance = &shared.instance_id;
-    let params = &req["params"];
+    let presented_key = req["params"]["host_key"].as_str().map(str::to_owned);
+    let mut stripped = req["params"].clone();
+    if let Some(fields) = stripped.as_object_mut() {
+        fields.remove("host_key");
+    }
+    let params = &stripped;
     let mut stop = false;
     let result = async {
         ensure!(
@@ -632,6 +648,12 @@ async fn control_reply(req: &Value, home: &str, shared: &Arc<Shared>) -> (Value,
             json!({"ticket":ticket,"profile_id":home,"instance_id":instance,"authority_epoch":shared.authority_epoch,
                 "runtime_protocol":1,"expires_in_seconds":crate::TICKET_TTL.as_secs()})
         };
+        if let Some(verb) = req["verb"].as_str()
+            && crate::session_policy::control_needs_host_key(verb)
+            && let Some(key) = &shared.host_key
+        {
+            ensure!(presented_key.as_deref().is_some_and(|presented| key.matches(presented)), "host_key_required");
+        }
         match req["verb"].as_str() {
             Some("identify") => Ok(
                 json!({"runtime_protocol":1,"state":state,"accepting_work":accepting_work,"instance_id":instance,"authority_epoch":shared.authority_epoch,"api_origin":origin,
@@ -827,7 +849,7 @@ mod tests {
         let held = try_profile_lock(root).unwrap().unwrap();
         let owner = OwnerConnection {
             origin: String::new(), mount: String::new(), profile: profile_id(root).unwrap(), control_home: root.into(),
-            instance: "draining".into(), authority_epoch: 1, native: true,
+            instance: "draining".into(), authority_epoch: 1, native: true, host_key: None,
         };
         let mut stopped = Box::pin(owner.wait_stopped(None));
         assert!(timeout(Duration::from_millis(200), &mut stopped).await.is_err());

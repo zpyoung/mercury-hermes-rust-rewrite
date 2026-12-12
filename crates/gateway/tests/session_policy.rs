@@ -12,8 +12,12 @@ use axum::{
     response::{IntoResponse, Response},
     routing::post,
 };
-use hermes_engine::settings::ProfileSettings;
+use hermes_engine::{
+    execution_policy::{ExecutionPolicy, canonical_json, digest_value},
+    settings::ProfileSettings,
+};
 use hermes_gateway::{
+    HostKey,
     client::{ClientError, ClientMessage, ClientOptions, GatewayClient},
     owner,
 };
@@ -29,7 +33,7 @@ use std::{
 };
 use tempfile::TempDir;
 use tokio::{
-    io::{AsyncBufReadExt, BufReader},
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     net::TcpListener,
     process::{Child, Command},
     sync::Notify,
@@ -38,6 +42,8 @@ use tokio::{
 };
 
 const TOKEN: &str = "session-policy-fixture-token-local-only";
+const HOST_KEY: &str = "session-policy-fixture-host-key-0123456789";
+const CONFORMANCE: &str = include_str!("fixtures/execution-policy-v1.json");
 
 
 #[derive(Default)]
@@ -231,7 +237,7 @@ impl Gateway {
         let mut command = Command::new(env!("CARGO_BIN_EXE_hermes-gateway"));
         command.args(["gateway", "run", "--port", "0", "--data-dir"]).arg(home);
         if required {
-            command.arg("--require-execution-policy");
+            command.args(["--require-execution-policy", "--host-key-stdin"]);
         }
         let mut process = command
             .env("HERMES_RUST_BASE_URL", format!("http://{}/v1", model.address))
@@ -241,11 +247,16 @@ impl Gateway {
             .env_remove("HERMES_RUST_MCP_URL")
             .env_remove("HERMES_GATEWAY_EXECUTION_POLICY")
             .env_remove("APPIMAGE")
-            .stdin(std::process::Stdio::null())
+            .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .kill_on_drop(true)
             .spawn()
             .unwrap();
+        let mut stdin = process.stdin.take().unwrap();
+        if required {
+            stdin.write_all(format!("{HOST_KEY}\n").as_bytes()).await.unwrap();
+        }
+        drop(stdin);
         let mut line = String::new();
         let mut stdout = BufReader::new(process.stdout.take().unwrap());
         timeout(Duration::from_secs(60), stdout.read_line(&mut line))
@@ -260,11 +271,21 @@ impl Gateway {
     }
 
     async fn host(&self) -> Client {
-        let control = owner::discover(&self.home).await.unwrap().expect("owner control socket");
+        let control = owner::discover(&self.home).await.unwrap().expect("owner control socket")
+            .with_host_key(HostKey::new(HOST_KEY).unwrap());
         let client = GatewayClient::new(ClientOptions::default());
         let events = client.subscribe();
         control.connect(&client).await.unwrap();
         Client { client, events }
+    }
+
+    /// What a process the model started would try: the control socket, without the host's key.
+    async fn keyless_host(&self) -> anyhow::Result<()> {
+        let control = owner::discover(&self.home).await?.expect("owner control socket");
+        let client = GatewayClient::new(ClientOptions::default());
+        let connected = control.connect(&client).await;
+        client.close();
+        connected
     }
 
     async fn old_client(&self) -> Client {
@@ -380,8 +401,8 @@ async fn inventory_contract_distinguishes_empty_one_tool_broken_extra_and_change
     let mut host = gateway.host().await;
     let described = host.describe().await;
     assert!(described["capabilities"].as_array().unwrap().contains(&json!("execution-policy-v1")), "{described}");
-    assert_eq!(described["execution_policy"]["mode"], "optional");
-    assert_eq!(described["execution_policy"]["version"], 1);
+    assert_eq!(described["authorization"], json!({"contract":"execution-policy-v1","supported_versions":[1],"required":false,
+        "methods":["session.policy.bind","session.policy.get","session.policy.revoke"]}));
 
     // Empty: an intentional inventory of nothing, distinct from an unavailable one.
     let empty_sid = host.session(work.path(), "empty").await;
@@ -427,6 +448,8 @@ async fn inventory_contract_distinguishes_empty_one_tool_broken_extra_and_change
     let extra = host.bind(&extra_sid, policy(&described, &extra_sid, 1, json!([{"name":"mcp__propose","source":"mcp:profile"}]))).await;
     assert_eq!(extra["state"], "active", "{extra}");
     assert_eq!(names(&extra, "tools"), vec!["mcp__propose"]);
+    let fixtures: Value = serde_json::from_str(CONFORMANCE).unwrap();
+    assert_eq!(extra["tools"][0]["schema_digest"], fixtures["tools"][0]["digest"], "the documented MCP schema digest is the one bound");
     assert!(extra["withheld"].as_array().unwrap().iter().any(|tool| tool["name"] == "mcp__extra" && tool["reason"] == "not_granted"), "{extra}");
     let reply = host.turn(&extra_sid, "extra-1", "[extra-denied] call:mcp__extra:{}").await;
     assert_eq!(reply["status"], "complete", "{reply}");
@@ -509,7 +532,10 @@ async fn required_mode_fails_closed_for_old_clients_invalidation_jobs_and_restar
     let gateway = Gateway::start(home.path(), &model, true).await;
     let old = gateway.old_client().await;
     let described = old.describe().await;
-    assert_eq!(described["execution_policy"]["mode"], "required", "{described}");
+    assert_eq!(described["authorization"]["required"], true, "{described}");
+    assert_eq!(described["authorization"]["supported_versions"], json!([1]));
+    let keyless = gateway.keyless_host().await;
+    assert!(keyless.as_ref().is_err_and(|error| format!("{error:#}").contains("host_key_required")), "{keyless:?}");
 
     // An old client creates a session but cannot run anything in it, and cannot bind a policy.
     let sid = old.session(work.path(), "managed").await;
@@ -530,9 +556,12 @@ async fn required_mode_fails_closed_for_old_clients_invalidation_jobs_and_restar
     let bound = host.bind(&sid, policy(&described, &sid, 1, json!([{"name":"write_file","source":"builtin"}]))).await;
     assert_eq!(bound["state"], "active", "{bound}");
     assert_eq!(old.policy(&sid).await["policy_digest"], bound["policy_digest"], "a viewer reads the same authenticated metadata");
-    let reply = host.turn(&sid, "host-1", &write("granted.txt")).await;
+    let first = host.ok("prompt.submit", json!({"session_id":sid,"submission_id":"host-1","text":write("granted.txt")})).await;
+    let reply = host.event("message.complete", |_| true).await["payload"].clone();
     assert_eq!(reply["status"], "complete", "{reply}");
     assert!(work.path().join("granted.txt").exists());
+    let unpinned = policy(&described, &sid, 1, json!([{"name":"mcp__propose","source":"mcp:profile"}]));
+    assert_eq!(host.refused("session.policy.bind", json!({"session_id":sid,"policy":unpinned})).await.reason(), Some("schema_digest_required"));
     let direct = format!("call:terminal:{}", json!({"command":"touch direct.txt"}));
     let reply = host.turn(&sid, "host-2", &direct).await;
     assert_eq!(reply["status"], "complete", "{reply}");
@@ -566,6 +595,9 @@ async fn required_mode_fails_closed_for_old_clients_invalidation_jobs_and_restar
     assert_eq!(changed["reason"], "configuration_changed");
     let refused = host.refused("prompt.submit", json!({"session_id":sid,"submission_id":"host-3","text":write("after-config.txt")})).await;
     assert_eq!(refused.reason(), Some("policy_invalidated"));
+    // A retried submission still reconciles to its original receipt without new work.
+    let again = host.ok("prompt.submit", json!({"session_id":sid,"submission_id":"host-1","text":write("granted.txt")})).await;
+    assert_eq!(again["admission_id"], first["admission_id"], "{again}");
     assert_eq!(model.count(), before);
 
     // A background job has no binding of its own, so its turn never starts.
@@ -676,4 +708,26 @@ async fn children_background_delegations_and_queued_turns_obey_the_live_binding(
 
     drop(host);
     gateway.stop().await;
+}
+
+#[test]
+fn conformance_fixtures_match_the_canonical_digests() {
+    let fixtures: Value = serde_json::from_str(CONFORMANCE).unwrap();
+    assert_eq!(fixtures["contract"], "execution-policy-v1");
+    for case in fixtures["policies"].as_array().unwrap() {
+        let parsed = ExecutionPolicy::parse(&case["input"]).unwrap_or_else(|error| panic!("{}: {error:?}", case["name"]));
+        assert_eq!(serde_json::to_value(&parsed).unwrap(), case["normalized"], "{}", case["name"]);
+        assert_eq!(canonical_json(&case["normalized"]), case["canonical"].as_str().unwrap(), "{}", case["name"]);
+        assert_eq!(parsed.digest(), case["digest"].as_str().unwrap(), "{}", case["name"]);
+    }
+    for case in fixtures["tools"].as_array().unwrap() {
+        let tool = &case["mcp_tool"];
+        let offered = json!({"type":"function","function":{
+            "name":format!("{}__{}", case["prefix"].as_str().unwrap(), tool["name"].as_str().unwrap()),
+            "description":tool["description"],"parameters":tool["inputSchema"],
+        }});
+        assert_eq!(offered, case["definition"], "{}", case["name"]);
+        assert_eq!(canonical_json(&case["definition"]), case["canonical"].as_str().unwrap(), "{}", case["name"]);
+        assert_eq!(digest_value(&case["definition"]), case["digest"].as_str().unwrap(), "{}", case["name"]);
+    }
 }
