@@ -230,6 +230,7 @@ struct Gateway {
     process: Child,
     endpoint: Value,
     home: PathBuf,
+    output: JoinHandle<String>,
 }
 
 impl Gateway {
@@ -249,6 +250,7 @@ impl Gateway {
             .env_remove("APPIMAGE")
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
             .kill_on_drop(true)
             .spawn()
             .unwrap();
@@ -263,7 +265,18 @@ impl Gateway {
             .await
             .expect("gateway did not publish its listener")
             .unwrap();
-        Self { process, endpoint: serde_json::from_str(&line).unwrap(), home: home.to_owned() }
+        let endpoint = serde_json::from_str(&line).unwrap();
+        let mut stderr = BufReader::new(process.stderr.take().unwrap());
+        let output = tokio::spawn(async move {
+            let (mut rest, mut errors) = (String::new(), String::new());
+            let _ = tokio::join!(
+                tokio::io::AsyncReadExt::read_to_string(&mut stdout, &mut rest),
+                tokio::io::AsyncReadExt::read_to_string(&mut stderr, &mut errors),
+            );
+            eprint!("{errors}");
+            format!("{line}{rest}{errors}")
+        });
+        Self { process, endpoint, home: home.to_owned(), output }
     }
 
     fn http_url(&self) -> String {
@@ -288,17 +301,13 @@ impl Gateway {
         connected
     }
 
-    async fn old_client(&self) -> Client {
-        let client = GatewayClient::new(ClientOptions::default());
-        let events = client.subscribe();
-        client.connect_native(&self.http_url(), TOKEN).await.unwrap();
-        Client { client, events }
-    }
 
-    async fn stop(mut self) {
+    /// Stop the owner and return everything it printed.
+    async fn stop(mut self) -> String {
         owner::discover(&self.home).await.unwrap().unwrap().stop().await.unwrap();
         let exit = timeout(Duration::from_secs(30), self.process.wait()).await.expect("gateway did not exit").unwrap();
         assert!(exit.success());
+        timeout(Duration::from_secs(10), self.output).await.expect("gateway output stayed open").unwrap()
     }
 }
 
@@ -314,6 +323,13 @@ impl Drop for Client {
 }
 
 impl Client {
+    async fn connect_native(gateway: &Gateway, token: &str) -> Self {
+        let client = GatewayClient::new(ClientOptions::default());
+        let events = client.subscribe();
+        client.connect_native(&gateway.http_url(), token).await.unwrap();
+        Self { client, events }
+    }
+
     async fn ok(&self, method: &str, params: Value) -> Value {
         self.client.request(method, params).await.unwrap_or_else(|error| panic!("{method}: {error:?}"))
     }
@@ -524,55 +540,98 @@ async fn inventory_contract_distinguishes_empty_one_tool_broken_extra_and_change
 
 
 #[tokio::test]
-async fn required_mode_fails_closed_for_old_clients_invalidation_jobs_and_restart() {
+async fn required_mode_fails_closed_for_ambient_clients_invalidation_jobs_and_restart() {
     let model = Model::start().await;
     let home = TempDir::new().unwrap();
     let work = TempDir::new().unwrap();
     settings(home.path(), json!({}));
     let gateway = Gateway::start(home.path(), &model, true).await;
-    let old = gateway.old_client().await;
-    let described = old.describe().await;
-    assert_eq!(described["authorization"]["required"], true, "{described}");
-    assert_eq!(described["authorization"]["supported_versions"], json!([1]));
+
+    // Nothing ambient gets in: not the control socket without the key, not the saved token.
     let keyless = gateway.keyless_host().await;
     assert!(keyless.as_ref().is_err_and(|error| format!("{error:#}").contains("host_key_required")), "{keyless:?}");
+    let saved_token = GatewayClient::new(ClientOptions::default());
+    assert!(saved_token.connect_native(&gateway.http_url(), TOKEN).await.is_err(), "the saved gateway token still opened a socket");
+    saved_token.close();
+    let ticket = reqwest::Client::new().post(format!("{}/api/auth/ws-ticket", gateway.http_url())).bearer_auth(TOKEN).send().await.unwrap();
+    assert!(ticket.status().is_client_error(), "ws-ticket with the saved token: {}", ticket.status());
 
-    // An old client creates a session but cannot run anything in it, and cannot bind a policy.
-    let sid = old.session(work.path(), "managed").await;
-    let refused = old.refused("prompt.submit", json!({"session_id":sid,"submission_id":"old-1","text":write("old.txt")})).await;
-    assert_eq!(refused.reason(), Some("policy_required"));
-    let refused = old.refused("session.policy.bind", json!({"session_id":sid,"policy":policy(&described, &sid, 1, json!([]))})).await;
-    assert_eq!(refused.reason(), Some("permission_denied"));
-    let methods = old.ok("rpc.discover", json!({})).await["methods"].clone();
-    assert!(methods.as_array().unwrap().contains(&json!("session.policy.get")));
-    assert!(!methods.as_array().unwrap().contains(&json!("session.policy.bind")));
-    assert_eq!(old.ok("session.info", json!({"session_id":sid})).await["tools"]["rust"], json!([]));
-    assert_eq!(model.count(), 0);
-    assert!(!work.path().join("old.txt").exists());
-
-    // The host binds one tool. The granted effect runs; a direct call to anything else is refused.
     let mut host = gateway.host().await;
-    host.ok("session.resume", json!({"session_id":sid})).await;
+    let described = host.describe().await;
+    assert_eq!(described["authorization"]["required"], true, "{described}");
+    assert_eq!(described["authorization"]["supported_versions"], json!([1]));
+
+    // Unbound, the host's own session runs nothing.
+    let sid = host.session(work.path(), "managed").await;
+    let refused = host.refused("prompt.submit", json!({"session_id":sid,"submission_id":"unbound-1","text":write("unbound.txt")})).await;
+    assert_eq!(refused.reason(), Some("policy_required"));
+    assert_eq!(host.ok("session.info", json!({"session_id":sid})).await["tools"]["rust"], json!([]));
+    assert_eq!(model.count(), 0);
+
+    // Bound to one tool: the granted effect runs, a direct call to anything else is refused.
     let bound = host.bind(&sid, policy(&described, &sid, 1, json!([{"name":"write_file","source":"builtin"}]))).await;
     assert_eq!(bound["state"], "active", "{bound}");
-    assert_eq!(old.policy(&sid).await["policy_digest"], bound["policy_digest"], "a viewer reads the same authenticated metadata");
     let first = host.ok("prompt.submit", json!({"session_id":sid,"submission_id":"host-1","text":write("granted.txt")})).await;
     let reply = host.event("message.complete", |_| true).await["payload"].clone();
     assert_eq!(reply["status"], "complete", "{reply}");
     assert!(work.path().join("granted.txt").exists());
-    let unpinned = policy(&described, &sid, 1, json!([{"name":"mcp__propose","source":"mcp:profile"}]));
-    assert_eq!(host.refused("session.policy.bind", json!({"session_id":sid,"policy":unpinned})).await.reason(), Some("schema_digest_required"));
     let direct = format!("call:terminal:{}", json!({"command":"touch direct.txt"}));
     let reply = host.turn(&sid, "host-2", &direct).await;
     assert_eq!(reply["status"], "complete", "{reply}");
     assert!(!work.path().join("direct.txt").exists());
     assert!(model.tool_results().iter().any(|result| result.contains("policy_denied")));
+    let unpinned = policy(&described, &sid, 1, json!([{"name":"mcp__propose","source":"mcp:profile"}]));
+    assert_eq!(host.refused("session.policy.bind", json!({"session_id":sid,"policy":unpinned})).await.reason(), Some("schema_digest_required"));
+
+    // Even the live token, leaked to a same-user process, reaches nothing in the bound session.
+    let live_token = owner::discover(home.path()).await.unwrap().unwrap()
+        .with_host_key(HostKey::new(HOST_KEY).unwrap()).local_token().await.unwrap();
+    let ambient = Client::connect_native(&gateway, &live_token).await;
+    let methods = ambient.ok("rpc.discover", json!({})).await["methods"].clone();
+    let mut listed: Vec<_> = methods.as_array().unwrap().iter().filter_map(Value::as_str).collect();
+    listed.sort_unstable();
+    assert!(listed.iter().all(|method| matches!(*method, "ping" | "gateway.ping" | "gateway.capabilities" | "client.capabilities" | "rpc.discover" | "runtime.describe")), "{listed:?}");
+    let settings_before = std::fs::read(home.path().join("agent-settings.json")).unwrap();
+    for (method, params) in [
+        ("session.resume", json!({"session_id":sid})),
+        ("session.events.since", json!({"session_id":sid,"after_sequence":0})),
+        ("session.history", json!({"session_id":sid})),
+        ("session.info", json!({"session_id":sid})),
+        ("session.list", json!({})),
+        ("session.create", json!({"title":"ambient","cwd":work.path()})),
+        ("prompt.submit", json!({"session_id":sid,"submission_id":"ambient-1","text":write("ambient.txt")})),
+        ("prompt.receipt", json!({"session_id":sid,"admission_id":first["admission_id"]})),
+        ("approval.respond", json!({"session_id":sid,"prompt_id":"any","choice":"once"})),
+        ("session.policy.get", json!({"session_id":sid})),
+        ("session.policy.bind", json!({"session_id":sid,"policy":policy(&described, &sid, 9, json!([{"name":"terminal","source":"builtin"}]))})),
+        ("config.get", json!({"key":"approval_mode"})),
+        ("config.set", json!({"key":"approval_mode","value":"off"})),
+        ("cron.manage", json!({"action":"list"})),
+        ("shell.exec", json!({"command":"touch shell.txt","cwd":work.path()})),
+    ] {
+        assert_eq!(ambient.refused(method, params).await.reason(), Some("permission_denied"), "{method}");
+    }
+    assert_eq!(std::fs::read(home.path().join("agent-settings.json")).unwrap(), settings_before, "an ambient client changed settings");
+    assert!(!work.path().join("ambient.txt").exists() && !work.path().join("shell.txt").exists());
+
+    // A grant the host issues for reading this one session works, and only for reading.
+    let grant: hermes_gateway::SessionGrant = serde_json::from_value(json!({
+        "actor":"quirky-viewer","sessions":[sid],"operations":["read"]})).unwrap();
+    let scoped_ticket = owner::discover(home.path()).await.unwrap().unwrap()
+        .with_host_key(HostKey::new(HOST_KEY).unwrap()).mint_scoped(grant).await.unwrap();
+    let viewer = GatewayClient::new(ClientOptions::default());
+    let viewer_events = viewer.subscribe();
+    scoped_ticket.connect(&viewer).await.unwrap();
+    let viewer = Client { client: viewer, events: viewer_events };
+    assert_eq!(viewer.policy(&sid).await["policy_digest"], bound["policy_digest"], "a viewer reads the same authenticated metadata");
+    let refused = viewer.refused("prompt.submit", json!({"session_id":sid,"submission_id":"viewer-1","text":write("viewer.txt")})).await;
+    assert_eq!(refused.reason(), Some("permission_denied"));
 
     // The binding host disconnecting invalidates the binding until a host binds again.
     drop(host);
     let invalidated = timeout(Duration::from_secs(10), async {
         loop {
-            let report = old.policy(&sid).await;
+            let report = viewer.policy(&sid).await;
             if report["state"] != "active" {
                 return report;
             }
@@ -580,25 +639,40 @@ async fn required_mode_fails_closed_for_old_clients_invalidation_jobs_and_restar
         }
     }).await.expect("binding stayed active after its host disconnected");
     assert_eq!(invalidated["reason"], "host_disconnected", "{invalidated}");
+    let mut host = gateway.host().await;
+    host.ok("session.resume", json!({"session_id":sid})).await;
     let before = model.count();
-    let refused = old.refused("prompt.submit", json!({"session_id":sid,"submission_id":"old-2","text":write("after-disconnect.txt")})).await;
+    let refused = host.refused("prompt.submit", json!({"session_id":sid,"submission_id":"host-3","text":write("after-disconnect.txt")})).await;
     assert_eq!(refused.reason(), Some("policy_invalidated"));
 
-    // Rebinding revalidates; a configuration change invalidates again.
-    let host = gateway.host().await;
-    host.ok("session.resume", json!({"session_id":sid})).await;
+    // Rebinding revalidates; a configuration change invalidates again. A retried
+    // submission still reconciles to its original receipt without new work.
     let rebound = host.bind(&sid, policy(&described, &sid, 2, json!([{"name":"write_file","source":"builtin"}]))).await;
     assert_eq!(rebound["state"], "active");
-    host.ok("config.set", json!({"key":"terminal_tools","value":false})).await;
-    let changed = old.policy(&sid).await;
+    host.ok("config.set", json!({"key":"approval_mode","value":"manual"})).await;
+    let changed = viewer.policy(&sid).await;
     assert_eq!(changed["state"], "invalidated", "{changed}");
     assert_eq!(changed["reason"], "configuration_changed");
-    let refused = host.refused("prompt.submit", json!({"session_id":sid,"submission_id":"host-3","text":write("after-config.txt")})).await;
+    let refused = host.refused("prompt.submit", json!({"session_id":sid,"submission_id":"host-4","text":write("after-config.txt")})).await;
     assert_eq!(refused.reason(), Some("policy_invalidated"));
-    // A retried submission still reconciles to its original receipt without new work.
     let again = host.ok("prompt.submit", json!({"session_id":sid,"submission_id":"host-1","text":write("granted.txt")})).await;
     assert_eq!(again["admission_id"], first["admission_id"], "{again}");
     assert_eq!(model.count(), before);
+
+    // A pending approval in the bound session can't be answered by the ambient client.
+    let rebound = host.bind(&sid, policy(&described, &sid, 3, json!([{"name":"write_file","source":"builtin"}]))).await;
+    assert_eq!(rebound["state"], "active");
+    host.ok("prompt.submit", json!({"session_id":sid,"submission_id":"host-5","text":write("approval.txt")})).await;
+    let request = host.event("approval.request", |_| true).await;
+    let answer = json!({"session_id":sid,"prompt_id":request["payload"]["prompt_id"],
+        "execution_generation":request["execution_generation"],"choice":"once"});
+    assert_eq!(ambient.refused("approval.respond", answer.clone()).await.reason(), Some("permission_denied"));
+    let mut denial = answer;
+    denial["choice"] = json!("deny");
+    host.ok("approval.respond", denial).await;
+    let reply = host.event("message.complete", |_| true).await["payload"].clone();
+    assert_eq!(reply["status"], "complete", "{reply}");
+    assert!(!work.path().join("approval.txt").exists());
 
     // A background job has no binding of its own, so its turn never starts.
     let job = host.ok("cron.manage", json!({"action":"create","name":"policy-job","prompt":write("job.txt"),
@@ -617,8 +691,9 @@ async fn required_mode_fails_closed_for_old_clients_invalidation_jobs_and_restar
 
     // Restart: bindings never persist, so the resumed session is unbound and refused.
     drop(host);
-    drop(old);
-    gateway.stop().await;
+    drop(viewer);
+    drop(ambient);
+    let output = gateway.stop().await;
     let gateway = Gateway::start(home.path(), &model, true).await;
     let host = gateway.host().await;
     let described_again = host.describe().await;
@@ -627,18 +702,33 @@ async fn required_mode_fails_closed_for_old_clients_invalidation_jobs_and_restar
     assert_eq!(host.policy(&sid).await["state"], "unbound");
     let refused = host.refused("prompt.submit", json!({"session_id":sid,"submission_id":"resumed-1","text":write("resumed.txt")})).await;
     assert_eq!(refused.reason(), Some("policy_required"));
-    let old_generation = policy(&described, &sid, 3, json!([{"name":"write_file","source":"builtin"}]));
+    let old_generation = policy(&described, &sid, 4, json!([{"name":"write_file","source":"builtin"}]));
     assert_eq!(host.refused("session.policy.bind", json!({"session_id":sid,"policy":old_generation})).await.reason(), Some("stale_generation"));
-    assert_eq!(model.count(), before);
-    for path in ["old.txt", "direct.txt", "after-disconnect.txt", "after-config.txt", "resumed.txt"] {
+    for path in ["unbound.txt", "direct.txt", "ambient.txt", "viewer.txt", "after-disconnect.txt", "after-config.txt", "approval.txt", "resumed.txt"] {
         assert!(!work.path().join(path).exists(), "{path} was written");
     }
-    let saved = ProfileSettings::load(home.path()).unwrap();
-    assert!(!saved.terminal_tools, "only the host's own config.set changed settings");
+    assert_eq!(ProfileSettings::load(home.path()).unwrap().approval_mode, "manual", "only the host's own config.set changed settings");
     drop(host);
-    gateway.stop().await;
+    let output = output + &gateway.stop().await;
+
+    // The host key never leaves the host: not in output, not on disk, not in any reply.
+    assert!(!output.contains(HOST_KEY), "the gateway printed its host key");
+    assert!(!described.to_string().contains(HOST_KEY) && !bound.to_string().contains(HOST_KEY));
+    assert!(!contains_bytes(home.path(), HOST_KEY.as_bytes()), "the host key was written under the profile");
 }
 
+/// Whether any file under `root` contains `needle`.
+fn contains_bytes(root: &Path, needle: &[u8]) -> bool {
+    let Ok(entries) = std::fs::read_dir(root) else { return false };
+    entries.flatten().any(|entry| {
+        let path = entry.path();
+        match entry.file_type() {
+            Ok(kind) if kind.is_dir() => contains_bytes(&path, needle),
+            Ok(kind) if kind.is_file() => std::fs::read(&path).is_ok_and(|bytes| bytes.windows(needle.len()).any(|window| window == needle)),
+            _ => false,
+        }
+    })
+}
 
 #[tokio::test]
 async fn children_background_delegations_and_queued_turns_obey_the_live_binding() {
@@ -646,7 +736,7 @@ async fn children_background_delegations_and_queued_turns_obey_the_live_binding(
     let home = TempDir::new().unwrap();
     let work = TempDir::new().unwrap();
     settings(home.path(), json!({"delegation":{"default_role":"worker","roles":{"worker":{"allow_background":true}}}}));
-    let gateway = Gateway::start(home.path(), &model, false).await;
+    let gateway = Gateway::start(home.path(), &model, true).await;
     let mut host = gateway.host().await;
     let described = host.describe().await;
     let sid = host.session(work.path(), "delegating").await;

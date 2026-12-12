@@ -523,10 +523,13 @@ impl Gateway {
             None => telegram_host::Host::new(library.root(), shutdown.clone()),
         };
         let execution_policy = config.execution_policy.effective()?;
-        ensure!(
-            execution_policy == ExecutionPolicyMode::Optional || config.host_key.is_some(),
-            "Required execution policy needs a host key (--host-key-stdin)"
-        );
+        if execution_policy == ExecutionPolicyMode::Required {
+            ensure!(config.host_key.is_some(), "Required execution policy needs a host key (--host-key-stdin)");
+            ensure!(!config.allow_remote, "Required execution policy serves loopback clients only");
+            // A same-user process can read a saved or inherited token, so managed mode never
+            // honors one: the bearer token is fresh, held in memory, and given only to the host.
+            config.token = format!("{}{}", new_id(), new_id());
+        }
         let authority_epoch = owner::advance_authority_epoch(library.root())?;
         let provider = Arc::new(StdMutex::new(provider::ProviderState {
             config: provider_config.clone(),
@@ -1741,6 +1744,9 @@ impl Shared {
     }
 
     fn allows_method(&self, peer: &Peer, method: &str) -> bool {
+        if self.execution_policy == ExecutionPolicyMode::Required && session_policy::ambient(peer) {
+            return permissions::handshake(method) || matches!(method, "rpc.discover" | "runtime.describe");
+        }
         if peer.peer_route().is_some() {
             return permissions::handshake(method)
                 || matches!(method, "rpc.discover" | "runtime.describe" | "peer.submit" | "peer.result");

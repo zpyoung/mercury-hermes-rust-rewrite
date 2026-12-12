@@ -39,9 +39,13 @@ jobs:
         run: cargo test --locked -p hermes-gateway --test session_policy --no-fail-fast -- --nocapture
       # The policy steps above ran with no Python. The upstream core suite covers Python cron
       # scripts and Python memory, so it gets the pinned runtime the Build workflow uses.
-      - name: Fetch the pinned Python runtime for upstream suites
+      - name: Fetch the pinned Python runtime and build the Python host for upstream suites
         if: ${{ !cancelled() }}
-        run: scripts/python-runtime.sh >> "$GITHUB_ENV"
+        run: |
+          scripts/python-runtime.sh >> "$GITHUB_ENV"
+          set -a; . <(grep -E '^PYO3_' "$GITHUB_ENV"); set +a
+          cargo build --locked -p hermes-python-host
+          echo "HERMES_PYTHON_HOST=$GITHUB_WORKSPACE/target/debug/hermes-python-host" >> "$GITHUB_ENV"
       - name: Gateway core unit tests
         if: ${{ !cancelled() }}
         run: cargo test --locked -p hermes-gateway-core --lib --no-fail-fast

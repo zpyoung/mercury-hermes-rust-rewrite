@@ -101,6 +101,12 @@ pub(crate) fn is_host(peer: &Peer) -> bool {
     peer.canonical && peer.local_native && !peer.scoped() && peer.member.is_none() && peer.peer_route().is_none()
 }
 
+/// A connection that is neither the host nor holding a grant the host issued. In
+/// required mode such a connection gets only the handshake and discovery.
+pub(crate) fn ambient(peer: &Peer) -> bool {
+    !is_host(peer) && peer.grant().is_none() && peer.peer_route().is_none()
+}
+
 struct Entry {
     binding: PolicyBinding,
     bound_by: String,
