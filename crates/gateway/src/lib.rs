@@ -579,7 +579,9 @@ impl Gateway {
         let scheduler_task = scheduler::start(shared.clone(), scheduler_store);
         shared.skill_curator.note_activity();
         shared.gateway_tasks.spawn(skill_curator::run(shared.clone()));
-        plugin_updates::start(shared.clone());
+        if plugin_updates::allowed() {
+            plugin_updates::start(shared.clone());
+        }
         if stock_plugins::has_memory_plugin() {
             let owner = shared.clone();
             *shared.memory_task.lock().await = Some(tokio::spawn(owner.run_memory_capture()));
@@ -1132,6 +1134,26 @@ impl Approval {
     }
 }
 
+/// The `runtime.describe` `build` member of the Quirky managed build: its profile, every
+/// capability it refuses with `unsupported_capability`, and the execution policy contract it
+/// requires. `--build-info` prints the same facts, so the release manifest cannot drift from them.
+fn managed_build_description() -> Value {
+    use hermes_engine::managed;
+    json!({"profile":managed::PROFILE,
+        "unsupported_capabilities":managed::refused().iter().map(|c| c.id()).collect::<Vec<_>>(),
+        "authorization":{"contract":managed::AUTHORIZATION_CONTRACT,"required":managed::MANAGED,
+            "supported_versions":if managed::MANAGED { managed::AUTHORIZATION_VERSIONS } else { &[] }}})
+}
+
+/// What `hermes-gateway --build-info` prints: [`managed_build_description`] plus the wire
+/// protocol and crate version.
+pub(crate) fn build_info() -> Value {
+    let mut info = managed_build_description();
+    info["protocol"] = json!(PROTOCOL);
+    info["version"] = json!(env!("CARGO_PKG_VERSION"));
+    info
+}
+
 #[derive(Debug)]
 struct RpcError {
     code: i64,
@@ -1152,6 +1174,13 @@ impl RpcError {
     }
     fn unsupported(message: impl Into<String>) -> Self {
         Self::new(4001, "unsupported_control", message)
+    }
+    /// A route this build leaves out (`hermes_engine::managed`), named in `data.capability`.
+    fn capability(capability: hermes_engine::managed::Capability) -> Self {
+        let mut error = Self::new(4001, "unsupported_capability",
+            hermes_engine::managed::Unsupported(capability).to_string());
+        error.data["capability"] = json!(capability.id());
+        error
     }
     fn internal(error: impl std::fmt::Display) -> Self {
         Self::new(-32603, "internal_error", error.to_string())
@@ -1768,6 +1797,9 @@ impl Shared {
                 result["hosted_room_execution"] = json!(self.can_execute_hosted_rooms(peer).await);
                 if !peer.scoped() {
                     result["session_create"] = json!({"sources":["cli","tui","gui","acp","tool","oneshot"],"parameters":["request_id","source","cwd","model","provider","title","cols"]});
+                }
+                if hermes_engine::managed::MANAGED {
+                    result["build"] = managed_build_description();
                 }
                 Ok(result)
             },
@@ -5094,6 +5126,34 @@ async fn socket_reply(
 
 #[cfg(test)]
 mod socket_tests;
+
+#[cfg(test)]
+mod build_info_tests {
+    use super::*;
+
+    #[test]
+    fn build_info_reports_this_build_and_never_claims_unenforced_authorization() {
+        let info = build_info();
+        let managed = hermes_engine::managed::MANAGED;
+        assert_eq!(info["profile"], if managed { "quirky-managed" } else { "standard" });
+        assert_eq!(info["protocol"], PROTOCOL);
+        assert_eq!(info["version"], env!("CARGO_PKG_VERSION"));
+        assert_eq!(info["authorization"]["contract"], "execution-policy-v1");
+        assert_eq!(info["authorization"]["required"], managed);
+        assert_eq!(info["unsupported_capabilities"].as_array().unwrap().len(), if managed { 7 } else { 0 });
+        let versions = info["authorization"]["supported_versions"].as_array().unwrap();
+        let enforced = if managed { hermes_engine::managed::AUTHORIZATION_VERSIONS.len() } else { 0 };
+        assert_eq!(versions.len(), enforced, "a standard build enforces no managed policy");
+    }
+
+    #[test]
+    fn a_refused_capability_is_a_distinct_wire_error() {
+        let error = RpcError::capability(hermes_engine::managed::Capability::PluginCatalog);
+        assert_eq!((error.code, &error.data["reason"], &error.data["capability"]),
+            (4001, &json!("unsupported_capability"), &json!("plugin_catalog")));
+        assert!(error.message.starts_with("unsupported_capability: plugin_catalog"));
+    }
+}
 
 #[cfg(test)]
 mod scoped_projection_tests {

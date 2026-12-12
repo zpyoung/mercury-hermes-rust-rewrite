@@ -1,0 +1,31 @@
+# Downstream divergences from upstream Mercury
+
+This fork builds the Quirky managed gateway from upstream `itsflownium/mercury-hermes-rust-rewrite` at `cda9167e28368f1bad57dbb8a8d123897c94ff51`. Every file that differs from that commit is listed here with why. [`check-divergences.sh`](check-divergences.sh) fails CI when a changed file has no line here. Without the `quirky-managed` feature, the Rust changes compile to upstream behavior.
+
+## Managed build gates
+
+- `crates/engine/src/managed.rs`: the `quirky-managed` capability list, the `unsupported_capability` error, and the Python program check.
+- `crates/engine/src/lib.rs`: declares the `managed` module.
+- `crates/engine/Cargo.toml`, `crates/gateway/core/Cargo.toml`, `crates/gateway/Cargo.toml`: the `quirky-managed` feature, plus the `mutants` dev-dependency for skipping gates that compile to no-ops in the standard build.
+- `Cargo.lock`: records that dev-dependency for `hermes-engine` and `hermes-gateway-core`.
+- `crates/engine/src/plugins.rs`: `python_host` and `python_hermes` find nothing, Python plugin installs are refused, and the Python plugin bridge isn't compiled in.
+- `crates/engine/src/plugins/runtime.rs`: Python plugin workers and the legacy bridge are refused before any process starts.
+- `crates/engine/src/plugins/updates.rs`: the remote plugin catalog isn't fetched.
+- `crates/engine/src/plugin_worker.rs`, `crates/engine/src/mcp.rs`: a worker or stdio MCP server that would run Python is refused before spawning.
+- `crates/engine/src/cron/script.rs`: `.py` job scripts are refused, and a Python program in the script command is checked.
+- `crates/gateway/src/plugin_updates.rs`, `crates/gateway/src/lib.rs`: the plugin update loop doesn't start. `runtime.describe` and `--build-info` report the build, and refusals map to the `unsupported_capability` wire error.
+- `crates/gateway/src/owner/cli.rs`: `hermes-gateway --build-info`.
+- `crates/gateway/src/methods.rs`: `config.set` refuses `plugin_auto_update: true` and `memory_provider: plugin:<id>`.
+- `crates/gateway/src/python_memory.rs`: plugin memory providers are refused and reported `unsupported`.
+- `crates/gateway/src/python_memory_tests.rs`, `crates/gateway/src/managed_build_tests.rs`: the hostile-profile gateway test.
+
+## Packaging and verification
+
+- `packaging/quirky/`: the build entrypoint, toolchain and compatibility pins, notice staging, manifest writer, package and signature verifiers, refusal cases, divergence and rollback checks, and this file.
+- `scripts/quirky-managed-smoke/`: the packaged smoke driver, with the fake provider and client from Quirky's M01 qualification harness.
+- `.github/workflows/quirky-managed.yml`: the managed build workflow.
+
+## Documentation
+
+- `docs/quirky-managed-build.md`: the managed build contract.
+- `docs/INDEX.md`, `docs/development.md`, `docs/verification.md`, `crates/gateway/README.md`: links to it and the managed memory behavior.

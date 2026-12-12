@@ -242,6 +242,7 @@ fn catalog_host(url: &reqwest::Url) -> bool {
 }
 
 async fn fetch(etag: Option<&str>) -> Result<Fetched> {
+    crate::managed::refuse(crate::managed::Capability::PluginCatalog)?;
     let redirects = reqwest::redirect::Policy::custom(|attempt| {
         if attempt.previous().len() < 5 && catalog_host(attempt.url()) { attempt.follow() } else { attempt.stop() }
     });
@@ -304,6 +305,7 @@ fn apply_catalog(root: &Path, fetched: Result<Fetched>) -> Result<Status> {
 /// Refresh the catalog and move installed plugins to its pins. Without a cached copy the whole
 /// catalog is fetched; otherwise an unchanged catalog costs one conditional request.
 pub async fn run(root: &Path) -> Result<Status> {
+    crate::managed::refuse(crate::managed::Capability::PluginCatalog)?;
     run_with_fetch(root, async |etag| fetch(etag.as_deref()).await).await
 }
 

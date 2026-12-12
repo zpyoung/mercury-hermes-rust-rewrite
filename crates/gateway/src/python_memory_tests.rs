@@ -495,3 +495,7 @@ async fn restart_delivers_a_committed_pending_handoff_once() {
     assert_eq!(handoffs(home.path()).len(), 1);
     model.abort();
 }
+
+#[cfg(feature = "quirky-managed")]
+#[path = "managed_build_tests.rs"]
+mod managed_build;

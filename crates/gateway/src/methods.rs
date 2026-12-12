@@ -128,6 +128,18 @@ fn require_idle_context(view: &View) -> std::result::Result<(), RpcError> {
 /// Languages with a translation in the desktop app.
 const LANGUAGES: &[(&str, &str)] = &[("en", "English")];
 
+/// The capability a managed build refuses for a `config.set`: turning on plugin auto-update or
+/// choosing a plugin memory provider. Profile files edited by hand are refused again at use.
+fn setting_refusal(managed: bool, key: &str, value: &Value) -> Option<hermes_engine::managed::Capability> {
+    use hermes_engine::managed::Capability;
+    let plugin_memory = value.as_str().is_some_and(|choice| choice.starts_with("plugin:"));
+    match key {
+        "plugin_auto_update" if managed && value.as_bool() == Some(true) => Some(Capability::PluginAutoUpdate),
+        "memory_provider" if managed && plugin_memory => Some(Capability::PythonMemory),
+        _ => None,
+    }
+}
+
 impl Shared {
     fn desktop(&self) -> bot_desktop::Desktop { bot_desktop::Desktop::new(self.library.root(), self.profile_name.clone()) }
 
@@ -733,6 +745,9 @@ impl Shared {
                 }
                 let value = params.get("value").cloned()
                     .ok_or_else(|| RpcError::invalid("value is required"))?;
+                if let Some(refused) = setting_refusal(hermes_engine::managed::MANAGED, &key, &value) {
+                    return Err(RpcError::capability(refused));
+                }
                 // Edit inside the settings lock against freshly loaded values:
                 // writing back a stale whole-map copy would drop sibling keys
                 // another client saved in the meantime.
@@ -1169,6 +1184,18 @@ fn battery() -> Option<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_managed_build_refuses_auto_update_and_plugin_memory_settings() {
+        use hermes_engine::managed::Capability;
+        assert_eq!(setting_refusal(true, "plugin_auto_update", &json!(true)), Some(Capability::PluginAutoUpdate));
+        assert_eq!(setting_refusal(true, "memory_provider", &json!("plugin:x")), Some(Capability::PythonMemory));
+        assert_eq!(setting_refusal(true, "plugin_auto_update", &json!(false)), None);
+        assert_eq!(setting_refusal(true, "memory_provider", &json!("notes")), None);
+        assert_eq!(setting_refusal(true, "approval_mode", &json!("plugin:x")), None);
+        assert_eq!(setting_refusal(false, "plugin_auto_update", &json!(true)), None);
+        assert_eq!(setting_refusal(false, "memory_provider", &json!("plugin:x")), None);
+    }
 
     #[tokio::test]
     async fn profile_project_and_usage_responses_match_the_stored_state() {

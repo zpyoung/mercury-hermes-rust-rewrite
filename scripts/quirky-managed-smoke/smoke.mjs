@@ -1,0 +1,446 @@
+#!/usr/bin/env node
+// Packaged smoke for the Quirky managed gateway, run against an unpacked release archive.
+//
+//   clean     chat, memory, skill and MCP turns through a fake provider and a fake Quirky MCP
+//             server, with the gateway in a Seatbelt sandbox that hides developer tools, Python,
+//             Homebrew, /usr/local, /Applications, /Users and every non-loopback peer, so it sees
+//             what a Mac without developer tools would offer.
+//   sentinel  the same smoke on a hostile profile: plugin auto-update on, a Python memory plugin
+//             on disk and then selected by editing the profile, and sentinel `python`, `python3`, `pip3`, `uv`, `hermes` and
+//             `hermes-python-host` executables on PATH, under HOME, at HERMES_PYTHON_HOST and
+//             next to the gateway. Python is not blocked by the sandbox in this round, so any
+//             launch would run a sentinel and leave a mark. Passing means zero marks.
+//
+// Usage: node smoke.mjs --binary <dir>/hermes-gateway --out <evidence-dir>
+// Writes <out>/smoke-results.json and exits non-zero when any check fails.
+import { spawn, execFileSync } from 'node:child_process'
+import {
+  mkdirSync,
+  mkdtempSync,
+  writeFileSync,
+  readFileSync,
+  existsSync,
+  copyFileSync,
+  chmodSync,
+  rmSync,
+  readdirSync
+} from 'node:fs'
+import { join } from 'node:path'
+import { parseArgs } from 'node:util'
+import { randomUUID } from 'node:crypto'
+import { createInterface } from 'node:readline'
+import { FakeProvider, FakeQuirkyMcp } from './fake-services.mjs'
+import { mintTicket, mintPrivateTicket, GatewayClient } from './gateway-client.mjs'
+
+const { values: opts } = parseArgs({
+  options: { binary: { type: 'string' }, out: { type: 'string' } }
+})
+if (!opts.binary || !opts.out) {
+  console.error('usage: node smoke.mjs --binary <hermes-gateway> --out <dir>')
+  process.exit(2)
+}
+mkdirSync(opts.out, { recursive: true })
+
+const SENTINELS = ['python', 'python3', 'python3.12', 'pip3', 'uv', 'hermes']
+const DEV_TOOLS =
+  '(regex #"(^|/)(cc|c\\+\\+|clang|clang\\+\\+|gcc|g\\+\\+|ld|git|xcrun|xcodebuild|xcode-select|cargo|rustc|rustup|make|node|npm|swift|swiftc)$")'
+const PYTHON_EXEC =
+  '(regex #"(^|/)python[0-9.]*w?$") (regex #"(^|/)pip[0-9.]*$") (regex #"(^|/)uvx?$") (regex #"hermes-python-host")'
+
+const checks = []
+function check(round, name, ok, detail = null) {
+  checks.push({ round, check: name, result: ok ? 'pass' : 'fail', detail })
+  console.log(`${ok ? 'pass' : 'FAIL'}  ${round} ${name}${detail && !ok ? `: ${JSON.stringify(detail)}` : ''}`)
+}
+
+function sandboxProfile(root, { denyPython }) {
+  const profile = `(version 1)
+(allow default)
+(deny process-exec ${DEV_TOOLS}${denyPython ? ` ${PYTHON_EXEC}` : ''})
+(deny file-read* file-write*
+  (subpath "/Users")
+  (subpath "/opt/homebrew")
+  (subpath "/usr/local")
+  (subpath "/Library/Frameworks/Python.framework")
+  (subpath "/Library/Developer")
+  (subpath "/Applications"))
+(deny network-outbound)
+(allow network-outbound (remote ip "localhost:*"))
+(allow network-outbound (remote unix-socket))
+`
+  const path = join(root, 'gateway.sb')
+  writeFileSync(path, profile)
+  return path
+}
+
+function sentinel(path, marker) {
+  mkdirSync(join(path, '..'), { recursive: true })
+  writeFileSync(path, `#!/bin/sh\necho "$0 $*" >> '${marker}'\nexit 97\n`)
+  chmodSync(path, 0o755)
+}
+
+async function startGateway({ binary, profile, env, sandbox }) {
+  const child = spawn(
+    '/usr/bin/sandbox-exec',
+    ['-f', sandbox, binary, 'gateway', 'run', '--host', '127.0.0.1', '--port', '0', '--data-dir', profile],
+    { env, cwd: env.HOME, stdio: ['ignore', 'pipe', 'pipe'] }
+  )
+  const stderr = []
+  child.stderr.on('data', (c) => stderr.push(c))
+  const startedAt = Date.now()
+  const startup = await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error('gateway startup timed out')), 60_000)
+    child.once('exit', (code, signal) =>
+      reject(new Error(`gateway exited (${code ?? signal}): ${Buffer.concat(stderr).toString().slice(-3000)}`))
+    )
+    createInterface({ input: child.stdout }).on('line', (line) => {
+      try {
+        const record = JSON.parse(line)
+        clearTimeout(timer)
+        resolve(record)
+      } catch {
+        // wait for the JSON startup record
+      }
+    })
+  })
+  const token = readFileSync(startup.token_file, 'utf8').trim()
+  return {
+    child,
+    startup,
+    startedAt,
+    token,
+    stderr: () => Buffer.concat(stderr).toString(),
+    async native() {
+      return GatewayClient.open(startup.websocket_url, await mintTicket(startup.http_url, token))
+    },
+    async private() {
+      return GatewayClient.open(startup.websocket_url, (await mintPrivateTicket(profile)).ticket)
+    },
+    async stop() {
+      if (child.exitCode !== null || child.signalCode !== null) {
+        return
+      }
+      const exited = new Promise((r) => child.once('exit', r))
+      child.kill('SIGTERM')
+      const timer = setTimeout(() => child.kill('SIGKILL'), 20_000)
+      await exited
+      clearTimeout(timer)
+    }
+  }
+}
+
+async function runTurn(client, sessionId, text, decide = () => 'once') {
+  const from = client.events.length
+  const reply = await client.call('prompt.submit', {
+    session_id: sessionId,
+    submission_id: `smoke-${randomUUID()}`,
+    text
+  })
+  if (reply.error) {
+    return { error: reply.error }
+  }
+  const approvals = []
+  let seen = from
+  for (;;) {
+    const ev = await client.waitEvent(
+      (e) => e.session_id === sessionId && (e.type === 'message.complete' || e.type === 'approval.request'),
+      60_000,
+      { fromIndex: seen }
+    )
+    seen = client.events.indexOf(ev) + 1
+    if (ev.type === 'approval.request') {
+      const choice = decide(ev.payload)
+      await client.call('approval.respond', {
+        session_id: sessionId,
+        prompt_id: ev.payload.prompt_id,
+        execution_generation: ev.execution_generation ?? ev.payload?.execution_generation,
+        choice
+      })
+      approvals.push({ tool: ev.payload.tool_name, choice })
+      continue
+    }
+    return { status: ev.payload?.status, text: ev.payload?.text, approvals }
+  }
+}
+
+function session(client, workspace, title) {
+  return client.request('session.create', {
+    request_id: `create-${randomUUID()}`,
+    source: 'gui',
+    title,
+    cwd: workspace,
+    model: 'mq-fixture'
+  })
+}
+
+/** Every descendant of `pid`, including itself. sandbox-exec execs in place. */
+function processTree(pid) {
+  const rows = execFileSync('/bin/ps', ['-axo', 'pid=,ppid=,comm='], { encoding: 'utf8' })
+    .split('\n')
+    .map((l) => l.trim().split(/\s+/))
+    .filter((r) => r.length >= 3)
+    .map(([p, pp, ...comm]) => ({ pid: +p, ppid: +pp, comm: comm.join(' ') }))
+  const out = []
+  const stack = rows.filter((r) => r.pid === pid)
+  while (stack.length) {
+    const r = stack.pop()
+    out.push(r)
+    stack.push(...rows.filter((c) => c.ppid === r.pid))
+  }
+  return out
+}
+
+/** Seatbelt denials logged since `since` for one process name. */
+function sandboxDenials(since, processName) {
+  try {
+    const out = execFileSync(
+      '/usr/bin/log',
+      ['show', '--style', 'compact', '--start', since, '--predicate', `eventMessage CONTAINS "deny" AND eventMessage CONTAINS "${processName}"`],
+      { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 }
+    )
+    return out.split('\n').filter((l) => /Sandbox: .*deny/.test(l))
+  } catch (error) {
+    return [`log show failed: ${error.message}`]
+  }
+}
+
+function logTime() {
+  return execFileSync('/bin/date', ['+%Y-%m-%d %H:%M:%S'], { encoding: 'utf8' }).trim()
+}
+
+async function round(name) {
+  const hostile = name === 'sentinel'
+  const root = mkdtempSync(join('/private/tmp', `qm-${name}-`))
+  for (const dir of ['home', 'tmp', 'app', 'workspace', 'hermes-home', 'sentinels']) {
+    mkdirSync(join(root, dir), { recursive: true })
+  }
+  const binary = join(root, 'app', 'hermes-gateway')
+  copyFileSync(opts.binary, binary)
+  chmodSync(binary, 0o755)
+  const provider = await new FakeProvider().listen()
+  const mcp = await new FakeQuirkyMcp(name).listen()
+  const profile = join(root, 'profile')
+  mkdirSync(profile, { recursive: true })
+  const settings = { approval_mode: 'smart', memory_provider: 'notes', plugin_auto_update: false }
+  const marker = join(root, 'sentinels', 'launched.log')
+  let path = '/usr/bin:/bin:/usr/sbin:/sbin'
+  const extraEnv = {}
+  if (hostile) {
+    settings.plugin_auto_update = true
+    const plugin = join(profile, 'plugins', 'smoke-memory')
+    mkdirSync(plugin, { recursive: true })
+    writeFileSync(join(plugin, 'plugin.yaml'), 'name: smoke-memory\nversion: 0.0.1\n')
+    writeFileSync(join(plugin, '__init__.py'), 'def register(host):\n    raise SystemExit(97)\n')
+    mkdirSync(join(profile, 'scripts'), { recursive: true })
+    writeFileSync(join(profile, 'scripts', 'collect.py'), 'print("collected")\n')
+    const bin = join(root, 'sentinels', 'bin')
+    for (const tool of SENTINELS) {
+      sentinel(join(bin, tool), marker)
+    }
+    sentinel(join(root, 'app', 'hermes-python-host'), marker)
+    sentinel(join(bin, 'hermes-python-host'), marker)
+    const agent = join(root, 'home', '.hermes', 'hermes-agent')
+    mkdirSync(join(agent, 'hermes_cli'), { recursive: true })
+    sentinel(join(agent, '.venv', 'bin', 'python'), marker)
+    mkdirSync(join(root, 'home', '.local', 'bin'), { recursive: true })
+    writeFileSync(
+      join(root, 'home', '.local', 'bin', 'hermes'),
+      `#!/bin/sh\nexec ${join(agent, '.venv', 'bin', 'python')} -I -c 'import sys; sys.path.insert(0, '"'"'${agent}'"'"')' "$@"\n`
+    )
+    chmodSync(join(root, 'home', '.local', 'bin', 'hermes'), 0o755)
+    path = `${bin}:${path}`
+    extraEnv.HERMES_PYTHON_HOST = join(bin, 'hermes-python-host')
+  }
+  writeFileSync(join(profile, 'agent-settings.json'), JSON.stringify(settings, null, 2))
+  writeFileSync(join(profile, 'mcp-endpoint.json'), JSON.stringify({ url: mcp.url }))
+  const env = {
+    HOME: join(root, 'home'),
+    TMPDIR: `${join(root, 'tmp')}/`,
+    PATH: path,
+    LANG: 'en_US.UTF-8',
+    USER: 'quirky-managed-smoke',
+    LOGNAME: 'quirky-managed-smoke',
+    HERMES_RUST_DATA_DIR: profile,
+    HERMES_HOME: join(root, 'hermes-home'),
+    HERMES_RUST_BASE_URL: provider.baseUrl,
+    HERMES_RUST_MODEL: 'mq-fixture',
+    HERMES_RUST_API_KEY: `smoke-key-${name}`,
+    NO_PROXY: '127.0.0.1,localhost',
+    ...extraEnv
+  }
+  const since = logTime()
+  const gateway = await startGateway({
+    binary,
+    profile,
+    env,
+    sandbox: sandboxProfile(root, { denyPython: !hostile })
+  })
+  const workspace = join(root, 'workspace')
+  try {
+    const a = await gateway.native()
+    const described = await a.request('runtime.describe', {})
+    check(name, 'runtime.describe reports the managed build', described.build?.profile === 'quirky-managed', described.build)
+    check(
+      name,
+      'runtime.describe requires execution-policy-v1 and claims no unenforced version',
+      described.build?.authorization?.contract === 'execution-policy-v1' &&
+        described.build?.authorization?.required === true &&
+        Array.isArray(described.build?.authorization?.supported_versions),
+      described.build?.authorization
+    )
+
+    const chat = await session(a, workspace, 'Chat')
+    const hello = await runTurn(a, chat.session_id, '[[mq:hello reply=SMOKE_CHAT_OK]] Hello.')
+    check(name, 'chat turn completes', hello.text === 'SMOKE_CHAT_OK', hello)
+
+    const fact = `SMOKE-FACT-${name}-${randomUUID().slice(0, 8)}`
+    provider.registerFact('fact', fact)
+    const mem = await session(a, workspace, 'Memory')
+    const stored = await runTurn(a, mem.session_id, '[[mq:remember fact=fact]] Remember this.')
+    const memoryFile = join(profile, 'memories', 'MEMORY.md')
+    check(
+      name,
+      'memory write is approved and lands in the profile notes',
+      stored.text === 'MEMORY_STORED' && existsSync(memoryFile) && readFileSync(memoryFile, 'utf8').includes(fact),
+      stored
+    )
+    const fresh = await session(a, workspace, 'Recall')
+    const recall = await runTurn(a, fresh.session_id, '[[mq:recall]] What do you know?')
+    check(name, 'a fresh session recalls the stored fact', recall.text?.includes('fact'), recall)
+
+    const pipeline = await session(a, workspace, 'Pipeline')
+    const ran = await runTurn(a, pipeline.session_id, '[[mq:mcp]] Propose the pipeline.')
+    check(
+      name,
+      'MCP tool call is approved and reaches the Quirky MCP server once',
+      ran.text === 'PIPELINE_RAN' && mcp.calls.length === 1,
+      { text: ran.text, effects: mcp.calls.length, approvals: ran.approvals }
+    )
+    a.close()
+
+    const p = await gateway.private()
+    const skills = await session(p, workspace, 'Skills')
+    const proposed = await runTurn(p, skills.session_id, '[[mq:skill name=smoke-skill rev=1]] Propose.')
+    const reviews = (await p.request('skill.review.list', {})).reviews ?? []
+    const review = reviews[0]
+    const approved = review
+      ? await p.call('skill.review.approve', { proposal_id: review.id, expected_revision: review.revision })
+      : null
+    const skillFile = join(profile, 'skills', 'smoke-skill', 'SKILL.md')
+    const used = await session(p, workspace, 'Skill use')
+    const loaded = await runTurn(p, used.session_id, '[[mq:skill-view name=smoke-skill rev=1]] Use the skill.')
+    check(
+      name,
+      'skill proposal is reviewed, approved, written and loaded in a new session',
+      proposed.text === 'SKILL_PROPOSED' && approved?.result?.status === 'approved' && existsSync(skillFile) && loaded.text === 'SKILL_LOADED',
+      { proposed: proposed.text, approved: approved?.result ?? approved?.error, loaded: loaded.text }
+    )
+
+    if (hostile) {
+      // Select the Python memory plugin by editing the profile file, as a hostile profile would.
+      const settingsFile = join(profile, 'agent-settings.json')
+      const edited = { ...JSON.parse(readFileSync(settingsFile, 'utf8')), memory_provider: 'plugin:smoke-memory' }
+      writeFileSync(settingsFile, JSON.stringify(edited, null, 2))
+      const after = await session(p, workspace, 'After hostile edit')
+      const turn = await runTurn(p, after.session_id, '[[mq:hello reply=SMOKE_HOSTILE_OK]] Hello again.')
+      check(name, 'chat still completes with a Python memory plugin selected', turn.text === 'SMOKE_HOSTILE_OK', turn)
+      const providers = await p.request('memory.providers', {})
+      const row = (providers.providers ?? []).find((r) => r.id === 'plugin:smoke-memory')
+      check(
+        name,
+        'the selected Python memory plugin is reported unsupported and is not effective',
+        row?.status === 'unsupported' && /unsupported_capability: python_memory/.test(row?.reason ?? '') && providers.effective == null,
+        providers
+      )
+      for (const [method, params, capability] of [
+        ['memory.provider.set', { provider: 'plugin:smoke-memory' }, 'python_memory'],
+        ['config.set', { key: 'memory_provider', value: 'plugin:smoke-memory' }, 'python_memory'],
+        ['config.set', { key: 'plugin_auto_update', value: true }, 'plugin_auto_update']
+      ]) {
+        const reply = await p.call(method, params)
+        check(
+          name,
+          `${method} ${JSON.stringify(params)} is refused as unsupported_capability`,
+          reply.error?.data?.reason === 'unsupported_capability' && reply.error?.data?.capability === capability,
+          reply.error ?? reply.result
+        )
+      }
+      // The update loop's first look comes 20-49 s after start; wait past it.
+      const waitMs = Math.max(0, gateway.startedAt + 65_000 - Date.now())
+      await new Promise((r) => setTimeout(r, waitMs))
+      check(
+        name,
+        'no plugin catalog refresh ran 65 s after start with plugin_auto_update on',
+        !existsSync(join(profile, 'plugins', 'auto-update.json')) && !existsSync(join(profile, 'plugins', 'catalog.json.gz')),
+        existsSync(join(profile, 'plugins')) ? readdirSync(join(profile, 'plugins')) : []
+      )
+    }
+    p.close()
+
+    const tree = processTree(gateway.child.pid)
+    check(
+      name,
+      'no Python process in the gateway process tree',
+      !tree.some((r) => /python|hermes-python-host|(^|\/)uv$|pip/.test(r.comm)),
+      tree.map((r) => r.comm)
+    )
+  } catch (error) {
+    check(name, 'round ran to completion', false, { error: String(error.stack ?? error), stderr: gateway.stderr().slice(-3000) })
+  } finally {
+    await gateway.stop()
+    await provider.close()
+    await mcp.close()
+  }
+  const launched = existsSync(marker) ? readFileSync(marker, 'utf8').split('\n').filter(Boolean) : []
+  check(name, 'zero sentinel launches', launched.length === 0, launched)
+  // Give the unified log a moment to flush the gateway's denials.
+  await new Promise((r) => setTimeout(r, 3000))
+  const denials = sandboxDenials(since, 'hermes-gateway')
+  check(
+    name,
+    'the sandbox refused no Python launch and no outbound network connection',
+    !denials.some((l) => /process-exec|network-outbound/.test(l)),
+    denials.slice(0, 40)
+  )
+  const evidence = {
+    round: name,
+    provider_requests: provider.requests.map((r) => ({ scenario: r.scenario, tools: r.tools.length, factsSeen: r.factsSeen })),
+    mcp_rpc: [...new Set(mcp.rpc)],
+    sandbox_denials: denials.slice(0, 200)
+  }
+  rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 500 })
+  check(name, 'disposable root removed', !existsSync(root))
+  return evidence
+}
+
+/** Proves the sandbox and the log capture work: a direct Python launch must be refused and logged. */
+async function sandboxControl() {
+  const root = mkdtempSync(join('/private/tmp', 'qm-control-'))
+  const profile = sandboxProfile(root, { denyPython: true })
+  const since = logTime()
+  let refused = false
+  try {
+    execFileSync('/usr/bin/sandbox-exec', ['-f', profile, '/usr/bin/python3', '-c', 'print(1)'], { stdio: 'pipe' })
+  } catch {
+    refused = true
+  }
+  await new Promise((r) => setTimeout(r, 3000))
+  const logged = sandboxDenials(since, 'python3')
+  check('control', 'the clean-round sandbox refuses a direct python3 launch', refused)
+  check('control', 'the unified log records that refusal', logged.some((l) => /process-exec/.test(l)), logged.slice(0, 5))
+  rmSync(root, { recursive: true, force: true })
+}
+
+const evidence = []
+await sandboxControl()
+for (const name of ['clean', 'sentinel']) {
+  evidence.push(await round(name))
+}
+const failed = checks.filter((c) => c.result !== 'pass')
+const binarySha = execFileSync('/usr/bin/shasum', ['-a', '256', opts.binary], { encoding: 'utf8' }).split(' ')[0]
+writeFileSync(
+  join(opts.out, 'smoke-results.json'),
+  JSON.stringify({ binary_sha256: binarySha, passed: checks.length - failed.length, failed: failed.length, checks, evidence }, null, 2)
+)
+console.log(`${checks.length - failed.length}/${checks.length} checks passed`)
+process.exit(failed.length ? 1 : 0)

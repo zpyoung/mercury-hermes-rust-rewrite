@@ -1,0 +1,104 @@
+# Quirky managed gateway build
+
+[Mercury documentation](INDEX.md)
+
+## Purpose
+
+Build, verify and hand over the headless gateway that Quirky installs on a user's Mac. It runs without Cargo, CPython or Mercury Desktop on that machine, and it can't be talked into starting Python by its profile.
+
+## Overview
+
+The managed build is `hermes-gateway` compiled with the `quirky-managed` Cargo feature on top of the default features, so native Reliquary memory stays in. Without the feature nothing changes: every gate below compiles to a no-op, and `runtime.describe` carries no `build` member.
+
+A managed binary refuses these routes whatever the profile's settings, installed plugins or environment say:
+
+| Capability id | What is refused |
+| --- | --- |
+| `python_plugins` | Plugins served by the Hermes Python host, and installing their Python packages |
+| `python_memory` | `memory_provider: plugin:<id>`; `memory.provider.set` and `config.set` refuse it, and a hand-edited profile gets no Python memory turn |
+| `python_cron_scripts` | Scheduled jobs whose script is a `.py` file. Shell scripts still run |
+| `python_host_discovery` | Finding `hermes-python-host` (next to the binary or at `HERMES_PYTHON_HOST`) or a Python Hermes agent (`hermes` on `PATH`, `~/.local/bin/hermes`, `~/.hermes/hermes-agent`) |
+| `plugin_auto_update` | The startup and daily plugin catalog refresh. The loop never starts, and `config.set plugin_auto_update true` is refused |
+| `plugin_catalog` | Fetching the remote plugin catalog on request |
+| `python_execution` | A plugin, MCP or scheduled-job process that is a Python interpreter, `pip`, `uv` or the Python host, named directly, through `env`, or by a script's `#!` line |
+
+Native skills, MCP over HTTP and installed stdio plugins, delegation, notes and Reliquary memory, and Anthropic Messages behave as in the standard build. A command the model runs through the terminal tool isn't covered here. Execution policy for tools is the job of the host-issued policy contract below.
+
+### Errors a client sees
+
+A refused RPC fails with code `4001`, `data.reason` `unsupported_capability` and `data.capability` set to one of the ids above. The message starts with `unsupported_capability: <id>`. A refusal deeper in a turn, such as a cron run or a plugin that cannot start, carries the same text in its error. `memory.providers` lists a selected Python plugin with `status: "unsupported"` and leaves `effective` null.
+
+### What the binary reports about itself
+
+`runtime.describe` gains a `build` member, and `hermes-gateway --build-info` prints the same object plus `protocol` and `version`:
+
+```json
+{"profile":"quirky-managed",
+ "unsupported_capabilities":["python_plugins","python_memory","python_cron_scripts","python_host_discovery","plugin_auto_update","plugin_catalog","python_execution"],
+ "authorization":{"contract":"execution-policy-v1","required":true,"supported_versions":[]},
+ "protocol":"hermes-gateway-v1","version":"0.3.0"}
+```
+
+`authorization.supported_versions` lists only the policy versions every managed entry path enforces. It stays empty until the gateway requires a bound execution policy, and an empty list makes the artifact ineligible for signing and installation. Never add a version the binary does not enforce.
+
+## Build the unsigned artifact
+
+On an Apple Silicon Mac with the Xcode command line tools, `jq` and `rustup`, from a clean checkout:
+
+```sh
+packaging/quirky/build-macos-arm64.sh <out-dir>
+packaging/quirky/package.sh <out-dir> <dist-dir>
+```
+
+The build uses the toolchain pinned in [`packaging/quirky/rust-toolchain`](../packaging/quirky/rust-toolchain), fetches the locked dependencies, then builds offline. It reads no signing credentials. `SOURCE_DATE_EPOCH` is the commit time, and checkout, Cargo and rustup paths are remapped for Rust and C, so two machines produce the same bytes.
+
+`<out-dir>` holds exactly these regular files:
+
+| File | Contents |
+| --- | --- |
+| `hermes-gateway` | The unsigned arm64 executable, carrying only the linker's ad-hoc signature |
+| `mercury-build.json` | The build manifest |
+| `LICENSE`, `LICENSE-HERMES-AGENT` | Hermes Rust and Hermes Agent MIT licenses |
+| `RELIQUARY-NOTICE`, `RELIQUARY-MPL-2.0` | The Reliquary notice the binary prints with `--licenses`, and the MPL-2.0 text from the locked checkout |
+| `LODESTONE-LICENSE` | The MIT license of Lodestone, which Reliquary links |
+| `THIRD-PARTY-NOTICES` | Every crate linked into the binary: name, version, declared license, source, and the license and notice files it publishes |
+| `SOURCE-OFFER` | Corresponding source for each MPL-2.0 component, including the modified `vendor/reliquary-project-environment` at the built commit |
+| `DIVERGENCES.md` | Each file this fork changes from the upstream pin, and why |
+
+`package.sh` packs them into `mercury-gateway-quirky-managed-<version>-<sha12>-aarch64-apple-darwin.tar.gz`, a flat ustar archive with fixed owners and times, and writes `<archive>.manifest.json` beside it. That detached manifest is `mercury-build.json` plus `archive {name, sha256, size}`. The archive never holds its own digest.
+
+### Manifest fields
+
+`mercury-build.json` (`schemaVersion` 1) records `name`, `version`, `upstream` and `fork` (repository and 40-hex SHA), `target`, `rust` (rustc and cargo versions), `profile`, `features`, `buildCommand`, `sourceDateEpoch` and `cargoLockSha256`. It also has `wireContract` (`hermes-gateway-v1` and the crate version), `minimumQuirkyBuild` and `profileSchema` from [`packaging/quirky/compatibility.json`](../packaging/quirky/compatibility.json), `runtimeAuthorization`, `eligibleForSigning`, `unsupportedCapabilities`, `binary` (unsigned digest and size), `nativeLibraries` (dynamic links from `otool -L` and statically bundled C or assembly crates) and `thirdPartyCrates`. Finally, `files` lists every file except the manifest itself. The runtime fields are copied from `--build-info`, so they can't disagree with the executable.
+
+## Verify a package
+
+Each verifier exits non-zero and names every problem it found. A package passes only when all its checks hold.
+
+- `packaging/quirky/verify-archive.sh <archive> <manifest> [fork-sha] [unpack-dir]` checks the archive digest, size and name, refuses members that aren't flat regular files, and compares the detached manifest with the archived one. It then runs `verify-build.sh` on the unpacked files.
+- `packaging/quirky/verify-build.sh <dir> [fork-sha]` checks the exact file set and every digest and size. It also checks that the executable is thin arm64 and links only `/usr/lib` and system frameworks, with no Python library. The binary must hold none of the Python plugin bridge or CPython text, and its `--build-info` and `--licenses` must match the manifest and `RELIQUARY-NOTICE`. The notices must be present, and `SOURCE-OFFER` must name the built commit and the locked Reliquary commit. `eligibleForSigning` is true exactly when a policy version is enforced.
+- `packaging/quirky/verify-signature.sh <executable> <team-id> <signed-sha256> [<mercury-build.json> <unsigned-sha256>]` accepts a signed executable only when its digest is pinned and codesign verifies it strictly. The signature must chain from a Developer ID Application certificate to Apple's root and carry the expected team, the hardened runtime and a secure timestamp. Gatekeeper must report a notarized Developer ID signature, and the unsigned manifest must name the unsigned digest and be eligible for signing.
+
+## Sign and notarize
+
+Signing runs only in Quirky's trusted CI, which holds the Developer ID and notary credentials. That job checks out this repository at a pinned SHA, runs `build-macos-arm64.sh`, signs `hermes-gateway` with the hardened runtime and no entitlements, notarizes it, and writes the final manifest the installer trusts. It must refuse a build whose `eligibleForSigning` is not `true`. This repository has no signing secrets. Its CI proves only that `verify-signature.sh` refuses unsigned, ad-hoc, tampered, unpinned and ineligible inputs.
+
+## What CI runs
+
+The [Quirky managed build](../.github/workflows/quirky-managed.yml) workflow runs on pushes to `avatar-bots-mercury` and `mercury/996-*` branches, and on demand. Each job runs on macOS 15:
+
+- `managed-tests` runs the gate tests with `--features quirky-managed`, then again in the standard build, which must refuse nothing.
+- Two `build` replicas build and package from different checkout paths on separate runners.
+- `verify` fails unless the two archives are byte-identical. It runs `verify-archive.sh`, [`check-divergences.sh`](../packaging/quirky/check-divergences.sh) and [`negative-tests.sh`](../packaging/quirky/negative-tests.sh), which damages good packages in 25 ways and fails unless each verifier refuses each one with the expected reason.
+- `smoke` unpacks the verified archive, with no build tools used, and runs [the packaged smoke](../scripts/quirky-managed-smoke/smoke.mjs). Its clean round runs chat, memory, skill and MCP turns in a sandbox that hides Python, developer tools, Homebrew, `/usr/local`, `/Applications`, `/Users` and the network. Its sentinel round repeats them on a hostile profile with sentinel Python programs planted everywhere the standard build looks, waits past the plugin update window, and fails on any sentinel launch, catalog refresh, Python process or sandbox denial.
+- `retain` downloads the newest earlier `quirky-managed-qualified` artifact, verifies it and its smoke results with [`check-rollback.sh`](../packaging/quirky/check-rollback.sh), and uploads this run's package as the new rollback target for 90 days.
+
+## Related docs
+
+- [Gateway API and headless operations](../crates/gateway/README.md)
+- [Build, test, and ship](development.md)
+- [Downstream divergences](../packaging/quirky/DIVERGENCES.md)
+
+## Notes
+
+The clean round emulates a Mac without developer tools by sandboxing the gateway on a hosted runner that has them; it isn't a fresh machine. The sandbox control check proves the sandbox refuses a direct `python3` launch and that the unified log records it. The sentinel round has Python allowed by the sandbox, so its zero-launch result comes from the binary.
