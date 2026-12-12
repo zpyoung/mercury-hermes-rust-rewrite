@@ -42,6 +42,9 @@ export CARGO_INCREMENTAL=0
 export CARGO_TARGET_DIR="$root/target/quirky-managed"
 # Build-host paths stay out of panic locations, so two machines produce the same bytes.
 export RUSTFLAGS="--remap-path-prefix=$root=/mercury --remap-path-prefix=$cargo_home=/cargo --remap-path-prefix=$rustup_home=/rustup"
+# ld derives LC_UUID before rustc strips the binary, so the debug map's object paths (inside the
+# checkout) would still change it: leave stabs out and drop the checkout prefix from them.
+RUSTFLAGS="$RUSTFLAGS -C link-arg=-Wl,-S -C link-arg=-Wl,-oso_prefix,$root/"
 # The same for C and assembly that build scripts compile (bundled SQLite, ring).
 export CFLAGS="-ffile-prefix-map=$root=/mercury -ffile-prefix-map=$cargo_home=/cargo"
 export CXXFLAGS="$CFLAGS" ASMFLAGS="$CFLAGS"
