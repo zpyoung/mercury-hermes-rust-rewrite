@@ -1,0 +1,51 @@
+name: Execution policy
+# Proof for the host-issued session execution policy (execution-policy-v1) on Apple Silicon, with
+# the standard feature set. Packaging and the managed build are proved by their own workflows.
+on:
+  push:
+    branches: ['mercury/997-*']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: execution-policy-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  test:
+    runs-on: macos-15
+    timeout-minutes: 170
+    env:
+      CARGO_INCREMENTAL: 0
+      CARGO_TERM_COLOR: never
+    steps:
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup update stable && rustup component add clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: execution-policy
+      - name: Record the toolchain and commit
+        run: |
+          {
+            echo "commit: $GITHUB_SHA"
+            rustc --version
+            cargo --version
+            sw_vers
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Engine policy, delegation and pinned-tool unit tests
+        run: cargo test --locked -p hermes-engine --lib --no-fail-fast -- execution_policy subagents pinned_tool
+      - name: Gateway execution policy integration tests
+        run: cargo test --locked -p hermes-gateway --test session_policy --no-fail-fast -- --nocapture
+      - name: Gateway core unit tests
+        if: ${{ !cancelled() }}
+        run: cargo test --locked -p hermes-gateway-core --lib --no-fail-fast
+      - name: Gateway suites at the changed boundary
+        if: ${{ !cancelled() }}
+        run: cargo test --locked -p hermes-gateway --no-fail-fast --test websocket --test managed_skills --test profile_host --test owner
+      - name: Engine turn suite
+        if: ${{ !cancelled() }}
+        run: cargo test --locked -p hermes-engine --test turn --no-fail-fast
+      - name: Clippy correctness and suspicious lints
+        if: ${{ !cancelled() }}
+        run: cargo clippy --locked -p hermes-engine -p hermes-gateway-core -p hermes-gateway --all-targets -- -A clippy::all -D clippy::correctness -D clippy::suspicious

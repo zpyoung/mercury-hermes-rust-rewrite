@@ -45,6 +45,7 @@ pub async fn serve(
     let mut root = None;
     let mut ephemeral = false;
     let mut hosted_rooms = false;
+    let mut require_execution_policy = false;
     let mut bound_provider = false;
     let mut token_file = None;
     let mut args = args.into_iter().peekable();
@@ -81,6 +82,7 @@ pub async fn serve(
         match arg.as_str() {
             "--ephemeral-token" => ephemeral = true,
             "--hosted-rooms" => hosted_rooms = true,
+            "--require-execution-policy" => require_execution_policy = true,
             "--bound-provider-env" => bound_provider = true,
             "--port" => {
                 port = args
@@ -119,7 +121,7 @@ pub async fn serve(
             }
             "--help" | "-h" => {
                 println!(
-                    "Hermes Rust gateway\n\nUsage: hermes-gateway [--host 127.0.0.1] [--port 8765] [--data-dir PATH] [--token-file PATH] [--allow-remote --tls-cert PATH --tls-key PATH] [--hosted-rooms]\n       hermes-gateway client --url URL [--token TOKEN] [--token-file PATH] [--tls-ca PATH | --accept-cert] [--method NAME] [--params JSON]\n\nProvider: HERMES_RUST_BASE_URL, HERMES_RUST_MODEL, HERMES_RUST_API_KEY\nSet HERMES_RUST_PROVIDER_KIND=cliproxyapi for a CLIProxyAPI endpoint. Optional settings use HERMES_RUST_CLIPROXYAPI_SETTINGS JSON.\nAuthentication: HERMES_RUST_GATEWAY_TOKEN or a private generated token file\nRemote mode: --allow-remote requires a non-loopback --host, --tls-cert, --tls-key, and HERMES_DASHBOARD_SESSION_TOKEN or dashboard basic auth\nClient token: HERMES_DASHBOARD_SESSION_TOKEN or HERMES_GATEWAY_TOKEN\nHosted rooms require --hosted-rooms.\nSupports a documented subset of Hermes' legacy and hermes-gateway-v1 WebSocket protocols.\nUse rpc.discover for the supported method list.\nUse hermes-gateway gateway skills --help for managed skill reviews.\nUse hermes-gateway gateway telegram --help for headless Telegram.\nUse gateway password --help for published sign-in.\nUse gateway status for private readiness and gateway drain to settle work before restart. Ctrl-C or SIGTERM shuts down immediately."
+                    "Hermes Rust gateway\n\nUsage: hermes-gateway [--host 127.0.0.1] [--port 8765] [--data-dir PATH] [--token-file PATH] [--allow-remote --tls-cert PATH --tls-key PATH] [--hosted-rooms] [--require-execution-policy]\n       hermes-gateway client --url URL [--token TOKEN] [--token-file PATH] [--tls-ca PATH | --accept-cert] [--method NAME] [--params JSON]\n\nProvider: HERMES_RUST_BASE_URL, HERMES_RUST_MODEL, HERMES_RUST_API_KEY\nSet HERMES_RUST_PROVIDER_KIND=cliproxyapi for a CLIProxyAPI endpoint. Optional settings use HERMES_RUST_CLIPROXYAPI_SETTINGS JSON.\nAuthentication: HERMES_RUST_GATEWAY_TOKEN or a private generated token file\nRemote mode: --allow-remote requires a non-loopback --host, --tls-cert, --tls-key, and HERMES_DASHBOARD_SESSION_TOKEN or dashboard basic auth\nClient token: HERMES_DASHBOARD_SESSION_TOKEN or HERMES_GATEWAY_TOKEN\nHosted rooms require --hosted-rooms.\n--require-execution-policy (or HERMES_GATEWAY_EXECUTION_POLICY=required) runs no turn without a host-issued session policy.\nSupports a documented subset of Hermes' legacy and hermes-gateway-v1 WebSocket protocols.\nUse rpc.discover for the supported method list.\nUse hermes-gateway gateway skills --help for managed skill reviews.\nUse hermes-gateway gateway telegram --help for headless Telegram.\nUse gateway password --help for published sign-in.\nUse gateway status for private readiness and gateway drain to settle work before restart. Ctrl-C or SIGTERM shuts down immediately."
                 );
                 println!(
                     "\nUse hermes-gateway [gateway] chat --help for terminal chat.\nUse hermes-gateway [gateway] admin --help for owner administration."
@@ -157,6 +159,9 @@ pub async fn serve(
     let provider = Config::from_profile_env((!bound_provider).then_some(root.as_path()));
     let mut config = GatewayConfig::new(&root, provider);
     config.hosted_rooms = hosted_rooms;
+    if require_execution_policy {
+        config.execution_policy = crate::ExecutionPolicyMode::Required;
+    }
     configure_stock_plugins(&mut config);
     config.bind = (host, port).into();
     config.allow_remote = allow_remote;
@@ -241,6 +246,7 @@ async fn serve_host(
     let mut host: IpAddr = "127.0.0.1".parse()?;
     let mut homes = Vec::new();
     let mut hosted_rooms = false;
+    let mut require_execution_policy = false;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--host" => {
@@ -253,8 +259,9 @@ async fn serve_host(
                 args.next().context("--profile requires a profile home")?,
             )),
             "--hosted-rooms" => hosted_rooms = true,
+            "--require-execution-policy" => require_execution_policy = true,
             "--help" | "-h" => {
-                println!("hermes-gateway gateway host [--host 127.0.0.1] [--port 8765] [--hosted-rooms] --profile PATH [--profile PATH ...]");
+                println!("hermes-gateway gateway host [--host 127.0.0.1] [--port 8765] [--hosted-rooms] [--require-execution-policy] --profile PATH [--profile PATH ...]");
                 return Ok(());
             }
             _ => bail!("Unknown host option {arg}. Use --help"),
@@ -269,6 +276,9 @@ async fn serve_host(
     for home in homes {
         let mut config = GatewayConfig::new(&home, Config::from_env());
         config.hosted_rooms = hosted_rooms;
+        if require_execution_policy {
+            config.execution_policy = crate::ExecutionPolicyMode::Required;
+        }
         config.stock_adapters.clone_from(&plugins.stock_adapters);
         config.teams_plugin = plugins.teams_plugin.clone();
         profiles.push(match gateway.start_profile(config).await {

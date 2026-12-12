@@ -22,6 +22,9 @@ pub fn warlock_help(args: &Value) -> Value {
 pub use hermes_warlock_tools::tool_specs as warlock_tool_specs;
 pub use hosted_effects::HostedEffectUnconfirmed;
 pub mod db;
+pub mod execution_policy;
+mod offered_tools;
+use offered_tools::{mcp_offered_specs, native_tool_specs};
 mod file_lock;
 mod migration_files;
 mod mcp;
@@ -134,6 +137,8 @@ pub struct TurnControls {
     pub restricted: bool,
     pub model_route_pinned: bool,
     pub delegate_wire: Option<crate::cliproxyapi::Wire>,
+    /// The host-issued binding this turn runs under; present, unlisted tools are neither offered nor run.
+    pub execution_policy: Option<execution_policy::PolicyBinding>,
 }
 
 impl TurnControls {
@@ -522,6 +527,7 @@ impl Session {
             }
         }
         options.validate()?;
+        execution_policy::ensure_admits(controls.execution_policy.as_ref())?;
         Attachment::validate_set(&attachments)?;
         let input = if controls.restricted { SessionInput::TextOnly } else { self.input };
         let text_only = input == SessionInput::TextOnly;
@@ -649,7 +655,7 @@ impl Session {
             let model_turn = Box::pin(self.run_model(
                 index, provider, fallbacks, tried, python_memory, &events, &cancel, &controls,
             ));
-            plugin_worker::scope_route(route, model_turn).await
+            plugin_worker::scope_route(route, execution_policy::scope(controls.execution_policy.clone(), model_turn)).await
         }).await;
         let result = match result {
             Ok(result) => result,
@@ -750,7 +756,9 @@ impl Session {
             plugins::PluginRuntime::new_route(self.profile_root.clone(), Some(active_provider_route(&provider)))
         }).clone());
         let turn = &self.history.turns[index];
-        let native_contributions = matches!((scope, self.settings.mcp_tools), ("native", true));
+        // Plugin prompt contributions run plugin code, which a bound policy does not grant.
+        let native_contributions = matches!((scope, self.settings.mcp_tools), ("native", true))
+            && controls.execution_policy.is_none();
         let plugin_references = if native_contributions {
             references::parse_plugins(&turn.prompt)
         } else {
@@ -789,24 +797,13 @@ impl Session {
         };
         let mut memory_results = Vec::new();
         let mut python_results = Vec::new();
-        let mut mcp = Vec::new();
-        if allow_tools && self.settings.connect_profile_mcp() {
-            match connector::connect(&self.profile_root).await {
-                Ok(server) => mcp.extend(server),
-                Err(error) => {
-                    eprintln!("profile MCP server unavailable: {error:#}");
-                    let _ = events.try_send(Event::Warning("The profile MCP server is unavailable for this turn.".into()));
-                }
-            }
-        }
+        let policy_binding = controls.execution_policy.as_ref();
         // Enabled catalog plugins (Agent Plugins v1) add their MCP servers; one that fails is skipped.
-        if let Some(runtime) = &runtime && self.settings.mcp_tools {
-            let (live, errors) = runtime.tool_connections().await;
-            mcp.extend(live);
-            for error in errors {
-                eprintln!("plugin server unavailable: {error}");
-            }
-        }
+        let (mut mcp, mcp_sources, _) = if allow_tools {
+            execution_policy::connect_mcp(&self.profile_root, &self.settings, runtime.as_ref(), policy_binding.map(|binding| binding.policy()), Some(events)).await
+        } else {
+            Default::default()
+        };
         let interactive_native = input == SessionInput::Native && !self.child && !self.scheduled && !controls.unattended;
         #[cfg(feature = "warlock")]
         let warlock = native_warlock::Turn::open(
@@ -820,21 +817,10 @@ impl Session {
             plugin_references: Vec::new(), tools: Vec::new(), owners: Default::default(),
         };
         if allow_tools {
-            prompt_snapshot::add_tools(&mut live, "stock", tools::tool_specs().into_iter().filter(|spec| {
-                spec["function"]["name"].as_str().is_some_and(|name| {
-                    self.settings.tool_enabled(name) && (name != "skill_manage" || managed_skill_available)
-                })
-            }));
             // A child turn runs as a native session, so it cannot carry a channel's approval,
             // skill and memory limits: only native turns delegate.
-            if self.delegates() {
-                prompt_snapshot::add_tools(&mut live, "delegate", [subagents::spec()]);
-            }
-            if self.settings.memory_tool {
-                prompt_snapshot::add_tools(&mut live, "notes", memory_spec.iter().cloned());
-            }
-            if self.processes.is_some() && self.settings.terminal_tools {
-                prompt_snapshot::add_tools(&mut live, "processes", processes::specs());
+            for (owner, spec) in native_tool_specs(&self.settings, managed_skill_available, self.delegates(), memory_spec.as_ref(), self.processes.is_some()) {
+                prompt_snapshot::add_tools(&mut live, owner, [spec]);
             }
             #[cfg(feature = "warlock")]
             if let Some(turn) = &warlock {
@@ -842,11 +828,7 @@ impl Session {
             }
             for server in &mcp {
                 if let Some(owner) = server.owner() && server.current(&self.profile_root, &self.settings) {
-                    prompt_snapshot::add_tools(&mut live, owner, server.model_specs().into_iter().filter(|spec| {
-                        spec["function"]["name"] != "skill_manage"
-                            && (self.processes.is_none()
-                                || !matches!(spec["function"]["name"].as_str(), Some("terminal" | "process_manage")))
-                    }));
+                    prompt_snapshot::add_tools(&mut live, owner, mcp_offered_specs(server, self.processes.is_some()));
                 }
             }
         }
@@ -870,7 +852,8 @@ impl Session {
         } else {
             prompt_snapshot::add_tools(&mut live, "native-memory", scoped_tools.into_iter().map(native_memory::MemoryTool::spec));
         }
-        let python = if let Some(mut binding) = python_memory
+        let python = if controls.execution_policy.is_none()
+            && let Some(mut binding) = python_memory
             && let Some(runtime) = &runtime
             && runtime.is_current(&binding.plugin).await
             && let Ok(settings) = settings::ProfileSettings::load(&self.profile_root)
@@ -968,7 +951,12 @@ impl Session {
             system
         };
         let system = with_plugin_prompt(&snapshot.system);
-        let advertised = &snapshot.tools;
+        let offered_under_policy = policy_binding.map(|binding| binding.offered(&snapshot.tools, &snapshot.owners, &live.tools, &mcp_sources));
+        if let Err(error) = execution_policy::ensure_admits(policy_binding) {
+            for server in &mut mcp { server.close().await; }
+            return Err(error);
+        }
+        let advertised = offered_under_policy.as_ref().unwrap_or(&snapshot.tools);
         let mut pending = Vec::new();
         let mut attachment_reads = Vec::new();
         'round: for round in 0..=self.settings.max_turns {
@@ -1249,7 +1237,8 @@ impl Session {
             let mut memory_called = false;
             let mut remaining = calls.as_slice();
             while let Some((call, next)) = remaining.split_first() {
-                if allow_tools
+                // A bound session checks each call against its policy, so it never batches.
+                if allow_tools && policy_binding.is_none()
                     && let Some(batch) = mcp_batch::Batch::select(remaining, &snapshot, &live, &mcp, &self.profile_root)
                 {
                     let results = batch.run(&mut mcp, &self.settings, &self.profile_root, events).await?;
@@ -1309,7 +1298,9 @@ impl Session {
                             _ => external.is_some_and(|server| server.current(&self.profile_root, &current)),
                         }
                     });
-                let (approved, result) = if !available {
+                let (approved, result) = if let Some(reason) = execution_policy::refusal(policy_binding, &call.name, owner, &mcp_sources, live_spec) {
+                    (false, execution_policy::refusal_result(reason).to_string())
+                } else if !available {
                     (false, unavailable_tool().to_string())
                 } else if call.name == "clarify" && clarify {
                     turn_controls::clarify(&call, events, self.settings.approval_timeout).await?
@@ -1423,6 +1414,7 @@ impl Session {
                         settings: self.settings.clone(),
                         grant: self.delegation_grant.clone(),
                         unattended: controls.unattended || self.scheduled,
+                        policy: controls.execution_policy.clone(),
                     };
                     let value = subagents::delegate(args, parent, events.clone(), cancel.clone()).await;
                     (true, value.to_string())
@@ -1535,7 +1527,8 @@ fn unavailable_tool() -> Value {
 }
 
 fn tool_enabled_now(profile: &Path, name: &str) -> bool {
-    settings::ProfileSettings::load(profile).is_ok_and(|current| current.tool_enabled(name))
+    execution_policy::current_admits(name)
+        && settings::ProfileSettings::load(profile).is_ok_and(|current| current.tool_enabled(name))
 }
 
 fn pinned_tool_is_current(

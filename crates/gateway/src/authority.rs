@@ -713,6 +713,8 @@ impl Shared {
             Some(peer) => self.attached(params, peer).await?,
             None => self.resolve(params).await?,
         };
+        let policy_session = lock(&session.summary).id.clone();
+        self.admit_under_policy(&policy_session)?;
         let mut attachments = Vec::new();
         {
             let view = lock(&session.view);

@@ -371,6 +371,10 @@ impl Mcp {
         self.authority = Some(Authority { profile: profile.to_owned(), owner, current: Arc::new(current) });
         self
     }
+    /// The name prefix this server's tools are exposed under.
+    pub(crate) fn prefix(&self) -> &str {
+        &self.prefix
+    }
     pub(crate) fn owner(&self) -> Option<&str> {
         self.authority.as_ref().map(|source| source.owner.as_str())
     }

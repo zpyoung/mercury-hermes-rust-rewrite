@@ -281,7 +281,7 @@ pub(crate) fn operation(method: &str) -> Option<SessionOperation> {
     Some(match method {
         "rpc.discover" | "runtime.describe" | "session.list" | "session.active_list" => Discover,
         "session.resume" | "session.activate" | "session.close" | "session.history" | "session.info" | "session.status" | "session.export" |
-        "session.events.since" | "prompt.receipt" | "approval.pending" | "approval.received" => Read,
+        "session.events.since" | "prompt.receipt" | "approval.pending" | "approval.received" | "session.policy.get" => Read,
         "prompt.submit" => Submit,
         "session.interrupt" | "prompt.cancel" | "prompt.replace_queued" | "session.steer" |
         "session.redirect" | "clarify.respond" | "approval.respond" | "prompt.resolve_unknown" |
