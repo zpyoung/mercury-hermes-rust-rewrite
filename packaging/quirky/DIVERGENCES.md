@@ -15,6 +15,7 @@ This fork builds the Quirky managed gateway from upstream `itsflownium/mercury-h
 - `crates/engine/src/cron/script.rs`: `.py` job scripts are refused, and a Python program in the script command is checked.
 - `crates/gateway/src/plugin_updates.rs`, `crates/gateway/src/lib.rs`: the plugin update loop doesn't start. `runtime.describe` and `--build-info` report the build, and refusals map to the `unsupported_capability` wire error.
 - `crates/gateway/src/owner/cli.rs`: `hermes-gateway --build-info`.
+- `crates/gateway/src/bundled.rs`: the managed build registers no WhatsApp adapters. The linked one needs the bundled Node bridge, and its bridge lookup embeds the build checkout's path, which breaks reproducibility.
 - `crates/gateway/src/methods.rs`: `config.set` refuses `plugin_auto_update: true` and `memory_provider: plugin:<id>`.
 - `crates/gateway/src/python_memory.rs`: plugin memory providers are refused and reported `unsupported`.
 - `crates/gateway/src/python_memory_tests.rs`, `crates/gateway/src/managed_build_tests.rs`: the hostile-profile gateway test.

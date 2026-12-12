@@ -1139,10 +1139,11 @@ impl Approval {
 /// requires. `--build-info` prints the same facts, so the release manifest cannot drift from them.
 fn managed_build_description() -> Value {
     use hermes_engine::managed;
+    let enforced: &[u32] = if managed::MANAGED { managed::AUTHORIZATION_VERSIONS } else { &[] };
     json!({"profile":managed::PROFILE,
         "unsupported_capabilities":managed::refused().iter().map(|c| c.id()).collect::<Vec<_>>(),
         "authorization":{"contract":managed::AUTHORIZATION_CONTRACT,"required":managed::MANAGED,
-            "supported_versions":if managed::MANAGED { managed::AUTHORIZATION_VERSIONS } else { &[] }}})
+            "supported_versions":enforced}})
 }
 
 /// What `hermes-gateway --build-info` prints: [`managed_build_description`] plus the wire

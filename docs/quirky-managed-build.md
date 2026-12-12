@@ -22,7 +22,7 @@ A managed binary refuses these routes whatever the profile's settings, installed
 | `plugin_catalog` | Fetching the remote plugin catalog on request |
 | `python_execution` | A plugin, MCP or scheduled-job process that is a Python interpreter, `pip`, `uv` or the Python host, named directly, through `env`, or by a script's `#!` line |
 
-Native skills, MCP over HTTP and installed stdio plugins, delegation, notes and Reliquary memory, and Anthropic Messages behave as in the standard build. A command the model runs through the terminal tool isn't covered here. Execution policy for tools is the job of the host-issued policy contract below.
+Native skills, MCP over HTTP and installed stdio plugins, delegation, notes and Reliquary memory, and Anthropic Messages behave as in the standard build. Discord, Telegram, Slack and Teams messaging stay in. WhatsApp is left out, because its linked adapter runs a Node bridge the headless artifact doesn't ship. A command the model runs through the terminal tool isn't covered here. Execution policy for tools is the job of the host-issued policy contract below.
 
 ### Errors a client sees
 

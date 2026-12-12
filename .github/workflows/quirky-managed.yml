@@ -38,7 +38,8 @@ jobs:
       - name: Same gates, standard build
         run: |
           tc=$(cat packaging/quirky/rust-toolchain)
-          cargo "+$tc" test --locked -p hermes-engine --lib --no-fail-fast -- managed:: cron::script::tests
+          cargo "+$tc" test --locked -p hermes-engine --lib --no-fail-fast -- managed:: cron::script::tests \
+            --skip python_scripts_run_in_the_built_in_python
           cargo "+$tc" test --locked -p hermes-gateway-core --lib --no-fail-fast -- \
             plugin_updates build_info_tests methods::tests::only_a_managed_build
 

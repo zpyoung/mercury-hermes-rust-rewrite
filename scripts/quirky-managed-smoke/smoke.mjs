@@ -381,7 +381,7 @@ async function round(name) {
     check(
       name,
       'no Python process in the gateway process tree',
-      !tree.some((r) => /python|hermes-python-host|(^|\/)uv$|pip/.test(r.comm)),
+      !tree.some((r) => /^(python[0-9.]*w?|pypy[0-9.]*|pip[0-9.]*|uvx?|hermes-python-host)$/.test(r.comm.split('/').pop())),
       tree.map((r) => r.comm)
     )
   } catch (error) {

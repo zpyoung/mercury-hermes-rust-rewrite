@@ -80,6 +80,10 @@ if [ -f "$binary" ]; then
     for marker in "Serve one Python Hermes plugin's tools over MCP stdio" "def add_compatible_packages" "Py_Initialize" "PyRun_SimpleString"; do
         if grep -aqF "$marker" "$binary"; then problem "embeds Python host code: $marker"; fi
     done
+    # Build-host paths would make the bytes depend on where the checkout was.
+    for marker in /Users/runner/ /private/var/folders/ /home/runner/; do
+        if grep -aqF "$marker" "$binary"; then problem "embeds a build-host path: $marker"; fi
+    done
     scratch=$(mktemp -d)
     trap 'rm -rf "$scratch"' EXIT
     if env -i PATH=/usr/bin:/bin HOME="$scratch" "$binary" --build-info > "$scratch/info.json" 2>/dev/null; then
