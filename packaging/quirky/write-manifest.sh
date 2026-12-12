@@ -53,7 +53,8 @@ jq -n -S \
       runtimeAuthorization: {
         contract: $info.authorization.contract,
         required: $info.authorization.required,
-        supportedVersions: $info.authorization.supported_versions
+        supportedVersions: $info.authorization.supported_versions,
+        methods: $info.authorization.methods
       },
       eligibleForSigning: ($info.authorization.required and ($info.authorization.supported_versions | length > 0)),
       unsupportedCapabilities: $info.unsupported_capabilities,

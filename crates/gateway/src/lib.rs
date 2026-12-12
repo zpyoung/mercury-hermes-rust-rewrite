@@ -1143,7 +1143,7 @@ fn managed_build_description() -> Value {
     json!({"profile":managed::PROFILE,
         "unsupported_capabilities":managed::refused().iter().map(|c| c.id()).collect::<Vec<_>>(),
         "authorization":{"contract":managed::AUTHORIZATION_CONTRACT,"required":managed::MANAGED,
-            "supported_versions":enforced}})
+            "supported_versions":enforced,"methods":managed::AUTHORIZATION_METHODS}})
 }
 
 /// What `hermes-gateway --build-info` prints: [`managed_build_description`] plus the wire

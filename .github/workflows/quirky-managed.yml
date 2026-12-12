@@ -15,7 +15,7 @@ env:
   BUILD_SHA: ${{ github.sha }}
 jobs:
   managed-tests:
-    name: Managed and standard gate tests
+    name: Managed gate tests
     runs-on: macos-15
     timeout-minutes: 150
     steps:
@@ -35,13 +35,31 @@ jobs:
           tc=$(cat packaging/quirky/rust-toolchain)
           cargo "+$tc" test --locked -p hermes-gateway-core --features quirky-managed --lib --no-fail-fast -- \
             managed_build plugin_updates build_info_tests methods::tests::only_a_managed_build
-      - name: Same gates, standard build
+
+  standard-tests:
+    name: Standard build keeps upstream Python behavior
+    runs-on: macos-15
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
+        with:
+          ref: ${{ env.BUILD_SHA }}
+          persist-credentials: false
+      - name: Install the pinned toolchain
+        run: rustup toolchain install "$(cat packaging/quirky/rust-toolchain)" --profile minimal --no-self-update
+      # As upstream Build does: the pinned CPython and the host the engine tests spawn. Only this
+      # job has them; the managed jobs and the packaged smoke never do.
+      - run: scripts/python-runtime.sh >> "$GITHUB_ENV"
+      - name: Build hermes-python-host
+        run: cargo "+$(cat packaging/quirky/rust-toolchain)" build --locked -p hermes-python-host
+      - name: Same gates and the Python routes they leave alone, standard build
+        env:
+          HERMES_PYTHON_HOST: ${{ github.workspace }}/target/debug/hermes-python-host
         run: |
           tc=$(cat packaging/quirky/rust-toolchain)
-          cargo "+$tc" test --locked -p hermes-engine --lib --no-fail-fast -- managed:: cron::script::tests \
-            --skip python_scripts_run_in_the_built_in_python
+          cargo "+$tc" test --locked -p hermes-engine --lib --no-fail-fast -- managed:: cron::script::tests
           cargo "+$tc" test --locked -p hermes-gateway-core --lib --no-fail-fast -- \
-            plugin_updates build_info_tests methods::tests::only_a_managed_build
+            plugin_updates build_info_tests methods::tests::only_a_managed_build python_memory::tests
 
   build:
     name: Build replica ${{ matrix.replica }}
@@ -159,7 +177,7 @@ jobs:
 
   retain:
     name: Retain the qualified artifact and check the previous one
-    needs: smoke
+    needs: [managed-tests, standard-tests, smoke]
     runs-on: macos-15
     timeout-minutes: 20
     permissions:

@@ -35,7 +35,7 @@ A refused RPC fails with code `4001`, `data.reason` `unsupported_capability` and
 ```json
 {"profile":"quirky-managed",
  "unsupported_capabilities":["python_plugins","python_memory","python_cron_scripts","python_host_discovery","plugin_auto_update","plugin_catalog","python_execution"],
- "authorization":{"contract":"execution-policy-v1","required":true,"supported_versions":[]},
+ "authorization":{"contract":"execution-policy-v1","required":true,"supported_versions":[],"methods":[]},
  "protocol":"hermes-gateway-v1","version":"0.3.0"}
 ```
 
@@ -87,7 +87,8 @@ Signing runs only in Quirky's trusted CI, which holds the Developer ID and notar
 
 The [Quirky managed build](../.github/workflows/quirky-managed.yml) workflow runs on pushes to `avatar-bots-mercury` and `mercury/996-*` branches, and on demand. Each job runs on macOS 15:
 
-- `managed-tests` runs the gate tests with `--features quirky-managed`, then again in the standard build, which must refuse nothing.
+- `managed-tests` runs the gate tests with `--features quirky-managed`.
+- `standard-tests` runs the same gates in the standard build, which must refuse nothing, with the pinned CPython and a built `hermes-python-host` as upstream Build provisions them, so the Python cron and memory tests prove the stock routes still work. Only this job has Python.
 - Two `build` replicas build and package from different checkout paths on separate runners.
 - `verify` fails unless the two archives are byte-identical. It runs `verify-archive.sh`, [`check-divergences.sh`](../packaging/quirky/check-divergences.sh) and [`negative-tests.sh`](../packaging/quirky/negative-tests.sh), which damages good packages in 25 ways and fails unless each verifier refuses each one with the expected reason.
 - `smoke` unpacks the verified archive, with no build tools used, and runs [the packaged smoke](../scripts/quirky-managed-smoke/smoke.mjs). Its clean round runs chat, memory, skill and MCP turns in a sandbox that hides Python, developer tools, Homebrew, `/usr/local`, `/Applications`, `/Users` and the network. Its sentinel round repeats them on a hostile profile with sentinel Python programs planted everywhere the standard build looks, waits past the plugin update window, and fails on any sentinel launch, catalog refresh, Python process or sandbox denial.

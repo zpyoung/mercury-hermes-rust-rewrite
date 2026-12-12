@@ -45,7 +45,7 @@ jq -e '
   and (.wireContract.name == "hermes-gateway-v1") and (.minimumQuirkyBuild | type == "string")
   and (.profileSchema.min | type == "number") and (.profileSchema.max >= .profileSchema.min)
   and .runtimeAuthorization.contract == "execution-policy-v1" and .runtimeAuthorization.required == true
-  and (.runtimeAuthorization.supportedVersions | type == "array")
+  and (.runtimeAuthorization.supportedVersions | type == "array") and (.runtimeAuthorization.methods | type == "array")
   and .eligibleForSigning == (.runtimeAuthorization.supportedVersions | length > 0)
   and (.unsupportedCapabilities | type == "array" and length > 0)
   and .binary.name == "hermes-gateway" and (.files | type == "array")
@@ -93,6 +93,7 @@ if [ -f "$binary" ]; then
           and .authorization.contract == $m[0].runtimeAuthorization.contract
           and .authorization.required == $m[0].runtimeAuthorization.required
           and .authorization.supported_versions == $m[0].runtimeAuthorization.supportedVersions
+          and .authorization.methods == $m[0].runtimeAuthorization.methods
           and .protocol == $m[0].wireContract.name and .version == $m[0].wireContract.version
           and .version == $m[0].version' "$scratch/info.json" >/dev/null ||
             problem "the executable's --build-info disagrees with the manifest"

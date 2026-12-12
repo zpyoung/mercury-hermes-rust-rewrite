@@ -23,6 +23,9 @@ pub const AUTHORIZATION_CONTRACT: &str = "execution-policy-v1";
 /// signing and installation.
 pub const AUTHORIZATION_VERSIONS: &[u32] = &[];
 
+/// The RPC methods that bind, read and revoke that policy. Empty while no version is enforced.
+pub const AUTHORIZATION_METHODS: &[&str] = &[];
+
 /// A route the managed build refuses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Capability {

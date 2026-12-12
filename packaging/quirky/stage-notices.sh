@@ -83,7 +83,8 @@ license_texts() {
     printf 'This executable was built from %s at commit %s.\n' "$fork_repo" "$fork_sha"
     printf 'The complete source of that build is available at:\n'
     printf '  https://github.com/%s/tree/%s\n  https://github.com/%s/archive/%s.tar.gz\n' "$fork_repo" "$fork_sha" "$fork_repo" "$fork_sha"
-    printf '\nThe Source Code Form of each MPL-2.0 component it contains:\n'
+    printf '\nThe Source Code Form of each MPL-2.0 component it contains, and of each crate this\n'
+    printf 'repository vendors, whatever its license:\n'
     jq -c '.[] | select(.kind == "vendored" or ((.license // "") | test("MPL")))' "$work/shipped.json" |
         while IFS= read -r row; do
             name=$(jq -r .name <<<"$row") version=$(jq -r .version <<<"$row") source=$(jq -r '.source // ""' <<<"$row")
