@@ -1,41 +1,39 @@
-// Copied unchanged from Quirky's M01 qualification harness (tests/tools/mercury-qualification).
+// Adapted from Quirky's M01 qualification harness (tests/tools/mercury-qualification). The smoke
+// never reads the profile's reusable gateway token: every socket uses a one-use interactive ticket
+// from the private control socket of the exact profile under test, over loopback only.
 import { connect as netConnect } from 'node:net'
-import { readFileSync } from 'node:fs'
+import { existsSync, realpathSync } from 'node:fs'
 import { join } from 'node:path'
 
-/** Mints a one-use WebSocket ticket with the profile's reusable gateway token. */
-export async function mintTicket(httpUrl, token) {
-  const res = await fetch(
-    new URL('/api/auth/ws-ticket', httpUrl.endsWith('/') ? httpUrl : `${httpUrl}/`),
-    {
-      method: 'POST',
-      headers: { Authorization: `Bearer ${token}` }
-    }
-  )
-  if (!res.ok) {
-    throw new Error(`ticket mint failed: HTTP ${res.status}`)
-  }
-  return (await res.json()).ticket
-}
-
 /**
- * Asks the profile owner's private control socket for an interactive ticket. Only that ticket
- * carries the private profile client authority that settings, skill review and routine edits need.
+ * Asks the profile owner's private control socket at `<dataDir>/gateway.sock` for an interactive
+ * ticket, after checking that the owner answering is the one for `dataDir`.
  */
 export async function mintPrivateTicket(dataDir) {
-  let socketPath = join(dataDir, 'gateway.sock')
-  try {
-    socketPath = readFileSync(join(dataDir, 'gateway.sock.path'), 'utf8').trim() || socketPath
-  } catch {
-    // the socket lives at its default path
+  const socketPath = join(dataDir, 'gateway.sock')
+  if (!existsSync(socketPath)) {
+    throw new Error(`no control socket at ${socketPath}`)
   }
   const identify = await controlCall(socketPath, 'identify', {})
+  const home = identify.hermes_home ?? identify.profile_id
+  if (typeof home !== 'string' || !existsSync(home) || realpathSync(home) !== realpathSync(dataDir)) {
+    throw new Error(`control socket ${socketPath} belongs to another profile`)
+  }
   const ticket = await controlCall(socketPath, 'session-ticket', {
-    profile_id: identify.hermes_home ?? identify.profile_id,
+    profile_id: home,
     instance_id: identify.instance_id,
     purpose: 'interactive'
   })
   return { ticket: ticket.ticket, identify }
+}
+
+/** The gateway's WebSocket URL, accepted only on plain loopback with the native path. */
+export function loopbackSocketUrl(wsUrl) {
+  const url = new URL(wsUrl)
+  if (url.protocol !== 'ws:' || url.hostname !== '127.0.0.1' || url.pathname !== '/api/ws') {
+    throw new Error(`refusing a non-loopback gateway socket: ${url.protocol}//${url.host}${url.pathname}`)
+  }
+  return url
 }
 
 function controlCall(socketPath, verb, params) {
@@ -74,7 +72,7 @@ function controlCall(socketPath, verb, params) {
 /** JSON-RPC client over the native gateway WebSocket with an event log and predicate waits. */
 export class GatewayClient {
   static async open(wsUrl, ticket, { native = true } = {}) {
-    const url = new URL(wsUrl)
+    const url = loopbackSocketUrl(wsUrl)
     if (native) {
       url.searchParams.set('native_dial', '1')
     } else {
@@ -203,13 +201,7 @@ export class GatewayClient {
   }
 }
 
-/** Opens a native socket with a fresh token ticket. */
-export async function openNative(startup, token) {
-  const ticket = await mintTicket(startup.http_url, token)
-  return GatewayClient.open(startup.websocket_url, ticket)
-}
-
-/** Opens a native socket with the private control-socket ticket. */
+/** Opens a native socket with the private control-socket ticket of `dataDir`'s owner. */
 export async function openPrivate(startup, dataDir) {
   const { ticket } = await mintPrivateTicket(dataDir)
   return GatewayClient.open(startup.websocket_url, ticket)

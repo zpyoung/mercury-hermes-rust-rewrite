@@ -30,7 +30,7 @@ import { parseArgs } from 'node:util'
 import { randomUUID } from 'node:crypto'
 import { createInterface } from 'node:readline'
 import { FakeProvider, FakeQuirkyMcp } from './fake-services.mjs'
-import { mintTicket, mintPrivateTicket, GatewayClient } from './gateway-client.mjs'
+import { mintPrivateTicket, GatewayClient } from './gateway-client.mjs'
 
 const { values: opts } = parseArgs({
   options: { binary: { type: 'string' }, out: { type: 'string' } }
@@ -103,16 +103,11 @@ async function startGateway({ binary, profile, env, sandbox }) {
       }
     })
   })
-  const token = readFileSync(startup.token_file, 'utf8').trim()
   return {
     child,
     startup,
     startedAt,
-    token,
     stderr: () => Buffer.concat(stderr).toString(),
-    async native() {
-      return GatewayClient.open(startup.websocket_url, await mintTicket(startup.http_url, token))
-    },
     async private() {
       return GatewayClient.open(startup.websocket_url, (await mintPrivateTicket(profile)).ticket)
     },
@@ -277,7 +272,7 @@ async function round(name) {
   })
   const workspace = join(root, 'workspace')
   try {
-    const a = await gateway.native()
+    const a = await gateway.private()
     const described = await a.request('runtime.describe', {})
     check(name, 'runtime.describe reports the managed build', described.build?.profile === 'quirky-managed', described.build)
     check(

@@ -1,5 +1,5 @@
-// Copied from Quirky's M01 qualification harness (tests/tools/mercury-qualification) with one
-// added scenario, skill-view, so the packaged smoke drives the same deterministic provider.
+// Copied from Quirky's M01 qualification harness (tests/tools/mercury-qualification) with an
+// added skill-view scenario and an allowlist for marker arguments.
 import { createServer } from 'node:http'
 
 /**
@@ -260,15 +260,21 @@ function findSubagentGoal(messages) {
   return texts.find((t) => /\[\[mq:child/.test(t)) ?? texts.find((t) => t.includes('[[mq:')) ?? ''
 }
 
+/** Scenario arguments a marker may set; anything else in the prompt is ignored. */
+const MARKER_ARGS = new Set(['child', 'edit', 'fact', 'file', 'n', 'name', 'pipeline', 'reply', 'rev', 'tasks'])
+
 export function parseMarker(text) {
   const m = /\[\[mq:([a-z-]+)([^\]]*)\]\]/.exec(text ?? '')
   if (!m) {
     return null
   }
-  const args = {}
+  // Prompt text reaches here from the gateway, so it only fills known keys of a prototype-free object.
+  const args = Object.create(null)
   for (const part of m[2].trim().split(/\s+/).filter(Boolean)) {
     const [k, ...v] = part.split('=')
-    args[k] = v.join('=') || true
+    if (MARKER_ARGS.has(k)) {
+      args[k] = v.join('=') || true
+    }
   }
   return { name: m[1], args }
 }
