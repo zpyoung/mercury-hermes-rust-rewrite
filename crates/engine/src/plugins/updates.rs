@@ -375,6 +375,14 @@ mod tests {
     use flate2::{Compression, write::GzEncoder};
     use std::io::Write;
 
+    #[tokio::test]
+    async fn a_refresh_that_cannot_lock_the_profile_reports_an_error_before_fetching() {
+        // A profile root that is a file leaves no plugins folder for the refresh lock, so the run
+        // ends before any request to the catalog.
+        let root = tempfile::NamedTempFile::new().unwrap();
+        assert!(run(root.path()).await.is_err());
+    }
+
     fn gz(rows: Value) -> Vec<u8> {
         let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
         encoder.write_all(rows.to_string().as_bytes()).unwrap();
