@@ -27,8 +27,9 @@ fi
 
 codesign --verify --strict --verbose=2 "$binary" >/dev/null 2>&1 || fail "codesign does not verify the signature"
 details=$(codesign -d --verbose=4 "$binary" 2>&1) || fail "codesign cannot read the signature"
-grep -q '^Signature=adhoc' <<<"$details" && fail "the signature is ad hoc"
+# A linker signature is also ad hoc; name it first so each refusal keeps its own reason.
 grep -q 'linker-signed' <<<"$details" && fail "only the linker signed it"
+grep -q '^Signature=adhoc' <<<"$details" && fail "the signature is ad hoc"
 grep -q '^Authority=Developer ID Application: ' <<<"$details" || fail "the signing authority is not a Developer ID Application certificate"
 grep -q '^Authority=Developer ID Certification Authority$' <<<"$details" || fail "the certificate does not chain to the Developer ID CA"
 grep -q '^Authority=Apple Root CA$' <<<"$details" || fail "the certificate does not chain to the Apple Root CA"

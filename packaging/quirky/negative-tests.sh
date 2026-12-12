@@ -17,7 +17,7 @@ expect() {
     local name=$1 reason=$2 output status=0
     shift 2
     output=$("$@" 2>&1) || status=$?
-    if [ "$status" -ne 0 ] && grep -qF "$reason" <<<"$output"; then
+    if [ "$status" -ne 0 ] && grep -qF -- "$reason" <<<"$output"; then
         jq -nc --arg case "$name" --arg reason "$reason" '{case: $case, result: "refused", reason: $reason}' >> "$report"
         printf 'ok    %s: refused (%s)\n' "$name" "$reason"
     else
@@ -114,7 +114,7 @@ dir=$(fresh signatures)
 unsigned="$dir/hermes-gateway"
 unsigned_sha=$(shasum -a 256 "$unsigned" | awk '{print $1}')
 team=ABCDE12345
-expect linker-signature-only "Developer ID" "$here/verify-signature.sh" "$unsigned" "$team" "$unsigned_sha"
+expect linker-signature-only "only the linker signed it" "$here/verify-signature.sh" "$unsigned" "$team" "$unsigned_sha"
 cp "$unsigned" "$scratch/adhoc"
 codesign --force --sign - "$scratch/adhoc" 2>/dev/null
 adhoc_sha=$(shasum -a 256 "$scratch/adhoc" | awk '{print $1}')
