@@ -1,0 +1,55 @@
+name: Spend grants
+# Proof for hard spending budgets (quirky-spend-grant-v1) on Apple Silicon: the standard build's
+# unit and engine turn tests, then the managed gateway process against a loopback relay fixture.
+# Packaging and the packaged smoke are proved by the Quirky managed build workflow.
+on:
+  push:
+    branches: ['mercury/1006-*']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: spend-grant-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  test:
+    runs-on: macos-15
+    timeout-minutes: 170
+    env:
+      CARGO_INCREMENTAL: 0
+      CARGO_TERM_COLOR: never
+    steps:
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup update stable && rustup component add clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: spend-grant
+      - name: Record the toolchain and commit
+        run: |
+          {
+            echo "commit: $GITHUB_SHA"
+            rustc --version
+            cargo --version
+            sw_vers
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Engine grant, provider, compaction and delegation unit tests
+        run: |
+          cargo test --locked -p hermes-engine --lib --no-fail-fast -- spend_grant provider:: context subagents execution_policy
+      - name: Engine turns in hard-budget mode against the relay fixture
+        run: cargo test --locked -p hermes-engine --test spend_grant --no-fail-fast -- --nocapture
+      - name: Gateway admission, describe and launch tests, standard build
+        if: ${{ !cancelled() }}
+        run: cargo test --locked -p hermes-gateway-core --lib --no-fail-fast -- spend_budget session_policy build_info_tests
+      - name: Managed gateway process in hard-budget and off modes
+        if: ${{ !cancelled() }}
+        run: cargo test --locked -p hermes-gateway --features quirky-managed --test spend_grant --no-fail-fast -- --nocapture
+      - name: Existing engine turn, policy and gateway policy suites
+        if: ${{ !cancelled() }}
+        run: |
+          cargo test --locked -p hermes-engine --test turn --test execution_policy --no-fail-fast
+          cargo test --locked -p hermes-gateway --test session_policy --no-fail-fast
+      - name: Clippy correctness and suspicious lints
+        if: ${{ !cancelled() }}
+        run: cargo clippy --locked -p hermes-engine -p hermes-gateway-core -p hermes-gateway --all-targets -- -A clippy::all -D clippy::correctness -D clippy::suspicious

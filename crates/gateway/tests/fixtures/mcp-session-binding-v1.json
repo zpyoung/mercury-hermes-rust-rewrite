@@ -1,0 +1,224 @@
+{
+  "contract": "mcp-session-binding-v1",
+  "describe": {
+    "contract": "mcp-session-binding-v1",
+    "versions": [
+      1
+    ],
+    "headers": [
+      "Mercury-Session",
+      "Mercury-Policy-Digest",
+      "Mercury-Session-Capability",
+      "Mercury-Turn",
+      "Mercury-Call",
+      "Mercury-Call-Origin"
+    ]
+  },
+  "bind": {
+    "method": "session.policy.bind",
+    "member": "mcp_session",
+    "fields": [
+      "version",
+      "endpoint",
+      "capability"
+    ],
+    "capability": "43 to 512 characters from A-Z a-z 0-9 - _; the host draws at least 256 random bits and issues a new one for every binding",
+    "endpoint": "http on 127.0.0.1 or [::1], equal to the profile's configured MCP endpoint, without userinfo, query or fragment"
+  },
+  "report": {
+    "contract": "mcp-session-binding-v1",
+    "version": 1
+  },
+  "headers": {
+    "every_request": [
+      "Mercury-Session",
+      "Mercury-Policy-Digest",
+      "Mercury-Session-Capability"
+    ],
+    "tool_requests": [
+      "Mercury-Turn",
+      "Mercury-Call",
+      "Mercury-Call-Origin"
+    ],
+    "tool_methods": [
+      "tools/call",
+      "resources/list",
+      "resources/read",
+      "prompts/list",
+      "prompts/get"
+    ],
+    "origins": [
+      "interactive",
+      "unattended",
+      "delegated"
+    ],
+    "call_id": "32 lowercase hexadecimal digits, new for every call"
+  },
+  "refusals": {
+    "reused_capability": "mcp_capability_reused",
+    "tracking_full": "mcp_session_capacity"
+  },
+  "placeholders": {
+    "{origin}": "host and port of the profile endpoint",
+    "{port}": "its port",
+    "{capability}": "a fresh capability"
+  },
+  "grants": [
+    {
+      "name": "version_2",
+      "mcp_session": {
+        "version": 2,
+        "endpoint": "http://{origin}/mcp",
+        "capability": "{capability}"
+      },
+      "parses": false,
+      "reason": "unsupported_mcp_session_version"
+    },
+    {
+      "name": "version_as_text",
+      "mcp_session": {
+        "version": "1",
+        "endpoint": "http://{origin}/mcp",
+        "capability": "{capability}"
+      },
+      "parses": false,
+      "reason": "invalid_mcp_session"
+    },
+    {
+      "name": "unknown_field",
+      "mcp_session": {
+        "version": 1,
+        "endpoint": "http://{origin}/mcp",
+        "capability": "{capability}",
+        "session": "another-session"
+      },
+      "parses": false,
+      "reason": "invalid_mcp_session"
+    },
+    {
+      "name": "missing_capability",
+      "mcp_session": {
+        "version": 1,
+        "endpoint": "http://{origin}/mcp"
+      },
+      "parses": false,
+      "reason": "invalid_mcp_session"
+    },
+    {
+      "name": "short_capability",
+      "mcp_session": {
+        "version": 1,
+        "endpoint": "http://{origin}/mcp",
+        "capability": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      },
+      "parses": false,
+      "reason": "invalid_mcp_session"
+    },
+    {
+      "name": "capability_outside_base64url",
+      "mcp_session": {
+        "version": 1,
+        "endpoint": "http://{origin}/mcp",
+        "capability": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa+"
+      },
+      "parses": false,
+      "reason": "invalid_mcp_session"
+    },
+    {
+      "name": "localhost_name",
+      "mcp_session": {
+        "version": 1,
+        "endpoint": "http://localhost:{port}/mcp",
+        "capability": "{capability}"
+      },
+      "parses": false,
+      "reason": "mcp_endpoint_not_loopback"
+    },
+    {
+      "name": "https_loopback",
+      "mcp_session": {
+        "version": 1,
+        "endpoint": "https://{origin}/mcp",
+        "capability": "{capability}"
+      },
+      "parses": false,
+      "reason": "mcp_endpoint_not_loopback"
+    },
+    {
+      "name": "remote_host",
+      "mcp_session": {
+        "version": 1,
+        "endpoint": "https://quirky.example/mcp",
+        "capability": "{capability}"
+      },
+      "parses": false,
+      "reason": "mcp_endpoint_not_loopback"
+    },
+    {
+      "name": "private_network",
+      "mcp_session": {
+        "version": 1,
+        "endpoint": "http://10.0.0.1:{port}/mcp",
+        "capability": "{capability}"
+      },
+      "parses": false,
+      "reason": "mcp_endpoint_not_loopback"
+    },
+    {
+      "name": "query",
+      "mcp_session": {
+        "version": 1,
+        "endpoint": "http://{origin}/mcp?session=a",
+        "capability": "{capability}"
+      },
+      "parses": false,
+      "reason": "invalid_mcp_session"
+    },
+    {
+      "name": "fragment",
+      "mcp_session": {
+        "version": 1,
+        "endpoint": "http://{origin}/mcp#a",
+        "capability": "{capability}"
+      },
+      "parses": false,
+      "reason": "invalid_mcp_session"
+    },
+    {
+      "name": "userinfo",
+      "mcp_session": {
+        "version": 1,
+        "endpoint": "http://user@{origin}/mcp",
+        "capability": "{capability}"
+      },
+      "parses": false,
+      "reason": "invalid_mcp_session"
+    },
+    {
+      "name": "not_an_object",
+      "mcp_session": "grant",
+      "parses": false,
+      "reason": "invalid_mcp_session"
+    },
+    {
+      "name": "another_path",
+      "mcp_session": {
+        "version": 1,
+        "endpoint": "http://{origin}/other",
+        "capability": "{capability}"
+      },
+      "parses": true,
+      "reason": "mcp_endpoint_mismatch"
+    },
+    {
+      "name": "ipv6_loopback_elsewhere",
+      "mcp_session": {
+        "version": 1,
+        "endpoint": "http://[::1]:{port}/mcp",
+        "capability": "{capability}"
+      },
+      "parses": true,
+      "reason": "mcp_endpoint_mismatch"
+    }
+  ]
+}

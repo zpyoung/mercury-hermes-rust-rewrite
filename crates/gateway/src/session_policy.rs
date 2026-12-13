@@ -7,6 +7,7 @@
 //! binding, whatever admitted it.
 use super::*;
 use hermes_engine::execution_policy::{self as policy, BindingState, ExecutionPolicy, InventoryContext, PolicyBinding};
+use hermes_engine::mcp_session::{self, McpSessionGrant};
 
 /// Whether this gateway runs turns without a host-issued policy.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
@@ -122,6 +123,8 @@ pub(crate) fn ambient(peer: &Peer) -> bool {
     !is_host(peer) && peer.grant().is_none() && peer.peer_route().is_none()
 }
 
+const MAX_SPENT_CAPABILITIES: usize = 65_536;
+
 struct Entry {
     binding: PolicyBinding,
     bound_by: String,
@@ -131,9 +134,24 @@ struct Entry {
 #[derive(Default)]
 pub(crate) struct Policies {
     entries: StdMutex<HashMap<String, Entry>>,
+    /// Fingerprints of every `mcp_session` capability this process accepted, so none is reused.
+    spent_capabilities: StdMutex<std::collections::HashSet<String>>,
 }
 
 impl Policies {
+    /// Accept a capability once per process, for any session. Past the limit no capability
+    /// is accepted, because one that can no longer be tracked could be replayed.
+    fn spend(&self, grant: &McpSessionGrant) -> std::result::Result<(), RpcError> {
+        let mut spent = lock(&self.spent_capabilities);
+        if spent.len() >= MAX_SPENT_CAPABILITIES {
+            return Err(RpcError::new(4009, "mcp_session_capacity", "This gateway accepts no more mcp_session capabilities until it restarts"));
+        }
+        if !spent.insert(grant.capability().fingerprint()) {
+            return Err(RpcError::new(4009, "mcp_capability_reused", "Issue a new mcp_session capability for every binding"));
+        }
+        Ok(())
+    }
+
     pub(crate) fn current(&self, session: &str) -> Option<PolicyBinding> {
         lock(&self.entries).get(session).map(|entry| entry.binding.clone())
     }
@@ -164,6 +182,12 @@ impl Policies {
             binding.invalidate(reason);
         }
     }
+}
+
+/// The binding view one admitted turn runs under, named by its admission ID.
+pub(crate) fn for_turn(binding: &PolicyBinding, admission: &str, unattended: bool) -> PolicyBinding {
+    let origin = if unattended { mcp_session::CallOrigin::Unattended } else { mcp_session::CallOrigin::Interactive };
+    binding.for_turn(admission, origin)
 }
 
 fn refusal(reason: &str) -> RpcError {
@@ -249,6 +273,12 @@ impl Shared {
         let raw = params.get("policy").filter(|value| value.is_object())
             .ok_or_else(|| RpcError::invalid("policy must be an object"))?;
         let parsed = ExecutionPolicy::parse(raw).map_err(|rejection| RpcError::new(4000, rejection.reason, rejection.message))?;
+        let mcp_session = params.get("mcp_session").filter(|value| !value.is_null())
+            .map(McpSessionGrant::parse).transpose()
+            .map_err(|rejection| RpcError::new(4000, rejection.reason, rejection.message))?;
+        if mcp_session.is_some() && !mcp_session::header_safe(sid) {
+            return Err(RpcError::new(4000, "invalid_mcp_session", "An mcp_session needs a session ID of visible ASCII characters"));
+        }
         if parsed.profile != self.profile_id {
             return Err(RpcError::new(4001, "unsupported_profile", "The policy names another profile"));
         }
@@ -277,14 +307,22 @@ impl Shared {
             }
         }
         let session = self.resolve(params).await?;
+        if let Some(grant) = &mcp_session {
+            let configured = hermes_engine::connector::summary(&session.profile_root).map(|summary| summary.url).unwrap_or_default();
+            if configured != grant.endpoint().as_str() {
+                return Err(RpcError::new(4001, "mcp_endpoint_mismatch", "mcp_session.endpoint is not the profile's MCP endpoint"));
+            }
+            // spent before discovery presents it, so a failed bind cannot be retried with the same capability
+            self.policies.spend(grant)?;
+        }
         let runtime = self.plugin_runtime(&session.profile_root).await;
-        let inventory = policy::resolve_inventory(
+        let inventory = policy::resolve_inventory_for(
             &session.profile_root, Some(&runtime), &parsed,
-            InventoryContext { processes: true, native_enrolled: false },
+            InventoryContext { processes: true, native_enrolled: false }, mcp_session.as_ref(),
         ).await.map_err(RpcError::internal)?;
         let shared = Arc::downgrade(self);
         let notify_session = sid.to_owned();
-        let binding = PolicyBinding::new(parsed, inventory, &session.profile_root, Some(Box::new(move |binding: &PolicyBinding| {
+        let binding = PolicyBinding::with_mcp_session(parsed, inventory, &session.profile_root, Some(Box::new(move |binding: &PolicyBinding| {
             let Some(shared) = shared.upgrade() else { return };
             let Ok(handle) = tokio::runtime::Handle::try_current() else { return };
             let report = binding.report();
@@ -295,7 +333,7 @@ impl Shared {
                     shared.emit(&session, "session.policy", report);
                 }
             });
-        })));
+        })), mcp_session);
         self.policies.install(sid, binding.clone(), &peer.id);
         let report = binding.report();
         self.emit(&session, "session.policy", report.clone());
@@ -327,6 +365,36 @@ mod tests {
         assert_eq!(authorization(true), json!({"contract":"execution-policy-v1","supported_versions":[1],"required":true,
             "methods":["session.policy.bind","session.policy.get","session.policy.revoke"]}));
         assert_eq!(authorization(false)["required"], false);
+    }
+
+    #[test]
+    fn each_mcp_session_capability_is_accepted_once_until_the_tracking_limit() {
+        let grant = |capability: &str| McpSessionGrant::parse(&json!({"version":1,"endpoint":"http://127.0.0.1:1/mcp","capability":capability})).unwrap();
+        let reason = |result: std::result::Result<(), RpcError>| result.unwrap_err().data["reason"].clone();
+        let policies = Policies::default();
+        let first = grant(&"a".repeat(43));
+        policies.spend(&first).unwrap();
+        assert_eq!(reason(policies.spend(&first)), "mcp_capability_reused");
+        assert_eq!(reason(policies.spend(&grant(&"a".repeat(43)))), "mcp_capability_reused", "reuse is found by value, for any session");
+        lock(&policies.spent_capabilities).extend((1..MAX_SPENT_CAPABILITIES - 1).map(|index| format!("filler-{index}")));
+        policies.spend(&grant(&"b".repeat(43))).unwrap();
+        assert_eq!(lock(&policies.spent_capabilities).len(), MAX_SPENT_CAPABILITIES);
+        assert_eq!(reason(policies.spend(&grant(&"c".repeat(43)))), "mcp_session_capacity", "past the limit the gateway fails closed");
+    }
+
+    #[test]
+    fn a_turn_view_names_its_admission_and_whether_anyone_attends_it() {
+        let root = tempfile::tempdir().unwrap();
+        let parsed = ExecutionPolicy::parse(&json!({"version":1,"policy_id":"p","revision":1,"actor":"quirky","role":"reviewer",
+            "profile":"profile","session":"s","gateway_generation":1,"tools":[]})).unwrap();
+        let binding = PolicyBinding::new(parsed, Default::default(), root.path(), None);
+        assert!(binding.turn().is_none());
+        let attended = for_turn(&binding, "admission-1", false);
+        assert_eq!(attended.turn().map(|turn| (turn.turn.as_str(), turn.origin)), Some(("admission-1", mcp_session::CallOrigin::Interactive)));
+        let unattended = for_turn(&binding, "admission-2", true);
+        assert_eq!(unattended.turn().map(|turn| (turn.turn.as_str(), turn.origin)), Some(("admission-2", mcp_session::CallOrigin::Unattended)));
+        unattended.revoke();
+        assert_eq!(binding.state(), BindingState::Revoked, "every view shares the session's binding");
     }
 
     #[test]

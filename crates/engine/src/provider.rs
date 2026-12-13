@@ -1130,6 +1130,8 @@ enum FailureKind {
     Rejection,
     Overflow,
     Permanent,
+    /// Refused for spending, before the request or by the relay: never retried, renewed or replaced.
+    SpendRefused,
 }
 
 #[derive(Debug)]
@@ -1140,6 +1142,8 @@ struct ProviderFailure {
     retry_until: Option<Instant>,
     cooldown_route: Option<[u8; 32]>,
     committed: bool,
+    /// The `quirky_spend_refusal` code of a 403, which only a granted call acts on.
+    spend_refusal: Option<String>,
 }
 
 impl ProviderFailure {
@@ -1151,7 +1155,12 @@ impl ProviderFailure {
             retry_until: None,
             cooldown_route: None,
             committed: false,
+            spend_refusal: None,
         }
+    }
+
+    fn spend(refusal: crate::spend_grant::Refusal) -> anyhow::Error {
+        Self::new(FailureKind::SpendRefused, refusal.to_string()).into()
     }
 
     fn set_retry_after(&mut self, retry_after: Option<Instant>) {
@@ -2458,6 +2467,8 @@ impl Provider {
                 && body["model"].as_str() == Some(self.config.model.trim()),
             "The model request differs from its bound provider route"
         );
+        let call = crate::spend_grant::authorize(endpoint, self.protocol == Protocol::Anthropic)
+            .map_err(ProviderFailure::spend)?;
         let mut credential = match &self.renew {
             Some(renew) => renew().await.map_err(|error| ProviderFailure::new(
                 FailureKind::Authentication, self.error_message(&format!("{error:#}")),
@@ -2489,6 +2500,11 @@ impl Provider {
                 self.discard_wire_continuation(body);
             }
             let mut request = self.post(endpoint, body, accept, &credential.key);
+            if let Some(call) = &call {
+                for (name, value) in call.attempt().map_err(ProviderFailure::spend)? {
+                    request = request.header(name, value);
+                }
+            }
             if let Some(timeout) = timeout { request = request.timeout(timeout); }
             let attempt: Result<ModelResponse> = async {
                 let response = Self::send_request(request, !credential.key.trim().is_empty(), self.config.kind).await?;
@@ -2510,6 +2526,15 @@ impl Provider {
                 Err(error) => ProviderFailure::new(FailureKind::Permanent, format!("{error:#}")),
             };
             failure.cooldown_route = Some(cooldown_route);
+            if let Some(call) = &call {
+                if let Some(code) = failure.spend_refusal.take() {
+                    failure.kind = FailureKind::SpendRefused;
+                    failure.retry_until = None;
+                    failure.message = call.refused(&code).to_string();
+                    return Err(failure.into());
+                }
+                failure.message = failure.message.replace(call.grant(), "[redacted]");
+            }
             if !failure.committed {
                 match credential.recover_rejected(&failure).await {
                     Ok(true) => continue,
@@ -2932,6 +2957,9 @@ pub(crate) async fn http_error(mut response: Response, authenticated: bool, kind
         }
     }
     let value = serde_json::from_slice::<Value>(&data).ok();
+    let spend_refusal = (status == reqwest::StatusCode::FORBIDDEN).then(|| {
+        value.as_ref()?.pointer("/error/quirky_spend_refusal")?.as_str().map(str::to_owned)
+    }).flatten();
     let reason = value.as_ref().and_then(|value| {
         value
             .pointer("/error/message")
@@ -2975,6 +3003,7 @@ pub(crate) async fn http_error(mut response: Response, authenticated: bool, kind
         let mut failure = ProviderFailure::new(kind, message);
         failure.status = Some(status);
         failure.set_retry_after(retry_after);
+        failure.spend_refusal = spend_refusal;
         failure.into()
     };
     if let Some(reason) = reason {

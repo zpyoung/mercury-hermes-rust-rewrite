@@ -1,7 +1,7 @@
 //! MCP client for an explicitly configured tool server: Streamable HTTP, or a
 //! local stdio process (Agent Plugins v1 `"type": "stdio"` servers).
 use anyhow::{Context, Result, bail, ensure};
-use crate::{plugin_worker::Worker, plugins::PluginAdmission};
+use crate::{mcp_session::McpSession, plugin_worker::Worker, plugins::PluginAdmission};
 use reqwest::Client;
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, path::{Path, PathBuf}, sync::Arc, time::Duration};
@@ -87,23 +87,32 @@ fn server_reply(message: &Value) -> Option<Value> {
 impl Mcp {
     pub(crate) async fn connect(url:&str,token:Option<String>)->Result<Self>{ Self::connect_http(url, token, vec![], "mcp").await }
     pub(crate) async fn connect_http(url:&str,token:Option<String>,headers:Vec<(String,String)>,prefix:&str)->Result<Self>{
-        Self::open_http(url, token, headers, prefix, None).await
+        Self::open_http(url, token, headers, prefix, None, None).await
+    }
+
+    /// The profile endpoint, presenting the session a host bound to it, if any.
+    pub(crate) async fn connect_session(url: &str, token: Option<String>, session: Option<McpSession>) -> Result<Self> {
+        Self::open_http(url, token, vec![], "mcp", None, session).await
     }
 
     pub(crate) async fn connect_installed_http(
         url: &str, token: Option<String>, headers: Vec<(String, String)>, prefix: &str,
         admission: PluginAdmission,
     ) -> Result<Self> {
-        Self::open_http(url, token, headers, prefix, Some(admission)).await
+        Self::open_http(url, token, headers, prefix, Some(admission), None).await
     }
 
     async fn open_http(
         url: &str, token: Option<String>, headers: Vec<(String, String)>, prefix: &str,
-        admission: Option<PluginAdmission>,
+        admission: Option<PluginAdmission>, session: Option<McpSession>,
     ) -> Result<Self> {
         let url=crate::connector::validated(url)?;
+        // a session's headers go to the endpoint the host bound and nowhere else, not even by redirect
+        ensure!(session.as_ref().is_none_or(|session| session.endpoint() == &url), "The MCP endpoint is not the one bound to this session");
         let client = Client::builder().connect_timeout(Duration::from_secs(15)).redirect(reqwest::redirect::Policy::none()).build()?;
-        let transport = Transport::Http(Http::new(client, url, token, headers));
+        let mut http = Http::new(client, url, token, headers);
+        http.presented = session;
+        let transport = Transport::Http(http);
         Self { transport, admission, version: VERSION.into(), next_id: 0, tools: BTreeMap::new(), prefix: prefix.into(), hooks: vec![], authority: None, filter: Default::default(), capabilities: Value::Null }.handshake().await
     }
 
@@ -233,8 +242,25 @@ impl Mcp {
         Some(http.request(method, initialized.then_some(self.version.as_str())))
     }
 
-    fn http(&self, body: Value) -> Option<reqwest::RequestBuilder> {
-        Some(self.http_request(reqwest::Method::POST, body["method"] != "initialize")?.json(&body))
+    fn http(&self, body: Value) -> Result<Option<reqwest::RequestBuilder>> {
+        let Some(request) = self.http_request(reqwest::Method::POST, body["method"] != "initialize") else { return Ok(None) };
+        let request = match (self.presented(), body["method"].as_str()) {
+            (Some(session), Some(method)) if is_tool_method(method) => session.call_headers(request)?,
+            _ => request,
+        };
+        Ok(Some(request.json(&body)))
+    }
+
+    /// The session this connection presents to a host-bound endpoint.
+    fn presented(&self) -> Option<&McpSession> {
+        match &self.transport {
+            Transport::Http(http) => http.presented.as_ref(),
+            _ => None,
+        }
+    }
+
+    fn ensure_presented_live(&self) -> Result<()> {
+        self.presented().map_or(Ok(()), McpSession::ensure_live)
     }
 
     /// Bounded like a request: a server that accepts the connection and then stalls must not hold
@@ -243,8 +269,9 @@ impl Mcp {
         if let Some(admission) = &self.admission {
             admission.verify_for_dispatch().await?;
         }
-        tokio::time::timeout(REQUEST_TIMEOUT, self.notify_unbounded(body)).await
-            .map_err(|_| anyhow::anyhow!("MCP server did not accept its initialization notification in time"))?
+        let result = tokio::time::timeout(REQUEST_TIMEOUT, self.notify_unbounded(body)).await
+            .map_err(|_| anyhow::anyhow!("MCP server did not accept its initialization notification in time"))?;
+        if self.presented().is_some() { result.map_err(crate::mcp_session::without_url) } else { result }
     }
 
     async fn notify_unbounded(&mut self, body: Value) -> Result<()> {
@@ -255,7 +282,8 @@ impl Mcp {
         if let Transport::Stdio { stdin, .. } = &mut self.transport {
             stdin.write_all(format!("{body}\n").as_bytes()).await?; stdin.flush().await?; return Ok(());
         }
-        let response = self.http(body).context("No transport")?.send().await?;
+        self.ensure_presented_live()?;
+        let response = self.http(body)?.context("No transport")?.send().await?;
         ensure!(response.status().is_success(), "MCP initialization notification failed ({})", response.status());
         Ok(())
     }
@@ -270,6 +298,7 @@ impl Mcp {
 
     async fn request_within(&mut self, method: &str, params: Value, limit: Duration) -> Result<Value> {
         let result = match tokio::time::timeout(limit, self.exchange(method, params)).await {
+            Ok(result) if self.presented().is_some() => result.map_err(crate::mcp_session::without_url),
             Ok(result) => result,
             Err(error) => Err(anyhow::Error::new(error)
                 .context(format!("MCP {method} did not answer within {} seconds", limit.as_secs()))),
@@ -309,7 +338,8 @@ impl Mcp {
                 if value.get("id") == Some(&json!(id)) && value.get("method").is_none() { break value; }
             }
         } else {
-            let response = self.http(body).context("No transport")?.send().await?;
+            self.ensure_presented_live()?;
+            let response = self.http(body)?.context("No transport")?.send().await?;
             ensure!(response.status().is_success(), "MCP {method} returned HTTP {}", response.status());
             let Transport::Http(http) = &mut self.transport else { bail!("No HTTP transport") };
             if method == "initialize" {
@@ -346,8 +376,9 @@ impl Mcp {
     }
     pub(crate) fn model_specs(&self) -> Vec<Value> {
         let mut credentials = Vec::new();
-        if let Transport::Http(Http { token, headers, .. }) = &self.transport {
+        if let Transport::Http(Http { token, headers, presented, .. }) = &self.transport {
             credentials.extend(token.iter().cloned());
+            credentials.extend(presented.iter().map(|session| session.capability().expose().to_owned()));
             for (name, value) in headers {
                 let name = name.to_ascii_lowercase();
                 if ["authorization", "cookie", "token", "secret", "key", "password"].iter().any(|field| name.contains(field)) {
@@ -386,7 +417,8 @@ impl Mcp {
         self.tools.get(name).is_some_and(|tool| Self::spec(name, tool) == *spec)
     }
     pub fn contains(&self, name: &str) -> bool { self.tools.contains_key(name) }
-    pub(crate) fn has_hook(&self, hook: &str) -> bool { self.hooks.iter().any(|h| h == hook) }
+    /// A host-bound endpoint serves tools only: lifecycle hooks would send it turn data outside a call.
+    pub(crate) fn has_hook(&self, hook: &str) -> bool { self.presented().is_none() && self.hooks.iter().any(|h| h == hook) }
     /// Run a Hermes lifecycle hook on the server; its callbacks' non-null results.
     pub(crate) async fn hook(&mut self, hook: &str, kwargs: Value) -> Result<Vec<Value>> {
         if let Some(source) = &self.authority
@@ -403,16 +435,21 @@ impl Mcp {
     pub async fn call(&mut self, name: &str, args: &Value) -> Result<Value> {
         let tool = self.tools.get(name).context("Unknown MCP tool")?;
         ensure!(args.is_object(), "MCP arguments must be an object");
-        let (method, params) = utilities::request(tool, args);
+        let (method, mut params) = utilities::request(tool, args);
+        // a bound endpoint learns who is calling from headers only, never from model-written metadata
+        if self.presented().is_some() && let Some(params) = params.as_object_mut() {
+            params.remove("_meta");
+        }
         self.request(&method, params).await
     }
 
     pub(crate) fn supports_parallel(&self, settings: &crate::settings::ProfileSettings) -> bool {
-        matches!(&self.transport, Transport::Http(http) if http.parallel(&self.version, settings))
+        matches!(&self.transport, Transport::Http(http) if http.presented.is_none() && http.parallel(&self.version, settings))
     }
 
     pub(crate) fn prepare_parallel(&mut self, name: &str, args: Value) -> Result<ParallelCall> {
         let Transport::Http(http) = &self.transport else { bail!("MCP needs Streamable HTTP") };
+        ensure!(http.presented.is_none(), "A session-bound MCP endpoint takes one call at a time");
         let tool = self.tools.get(name).context("Unknown MCP tool")?;
         ensure!(args.is_object(), "MCP arguments must be an object");
         let authority = self.authority.clone().context("Missing MCP profile authority")?;
@@ -441,7 +478,7 @@ impl Mcp {
 
     // Schedule before awaiting: dropping a close waiter must not cancel the DELETE.
     fn close_http(&mut self) -> Option<tokio::task::JoinHandle<()>> {
-        if !matches!(&self.transport, Transport::Http(Http { session: Some(_), .. })) { return None; }
+        if !matches!(&self.transport, Transport::Http(Http { session: Some(_), .. })) || self.ensure_presented_live().is_err() { return None; }
         let req = self.http_request(reqwest::Method::DELETE, true)?;
         let Transport::Http(Http { session, runtime, .. }) = &mut self.transport else { return None };
         session.take()?;

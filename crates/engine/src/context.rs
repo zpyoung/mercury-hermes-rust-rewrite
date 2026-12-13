@@ -419,7 +419,7 @@ pub(crate) async fn compress(history: &mut History, running: usize, provider: &P
 }
 
 async fn summarize(provider: &Provider, previous: &str, piece: &str, redact: bool) -> String {
-    match tokio::time::timeout(SUMMARY_TIMEOUT, ask(provider, previous, piece, redact)).await {
+    match tokio::time::timeout(SUMMARY_TIMEOUT, crate::spend_grant::compaction_call(ask(provider, previous, piece, redact))).await {
         Ok(Ok(text)) => text,
         // The conversation must be able to go on without the summarizer: keep what was asked.
         _ => fallback(previous, piece),

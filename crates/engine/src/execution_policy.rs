@@ -5,6 +5,7 @@
 //! bound, only granted tools are offered and every call is checked again against the
 //! live binding, so revocation and invalidation reach queued, delegated and background
 //! work. A binding that cannot prove its inventory is current refuses every call.
+use crate::mcp_session::{CallOrigin, McpSession, McpSessionGrant, TurnIdentity};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -343,7 +344,11 @@ impl BindingState {
 /// One policy bound to one session. Clones share state, so a revocation or an
 /// invalidation is seen at once by every turn, child and background task holding it.
 #[derive(Clone)]
-pub struct PolicyBinding(Arc<Bound>);
+pub struct PolicyBinding {
+    bound: Arc<Bound>,
+    /// The admitted turn this view acts for; the session's binding itself has none.
+    turn: Option<TurnIdentity>,
+}
 
 struct Bound {
     policy: ExecutionPolicy,
@@ -353,6 +358,7 @@ struct Bound {
     configuration: String,
     state: RwLock<BindingState>,
     on_change: Option<Box<dyn Fn(&PolicyBinding) + Send + Sync>>,
+    mcp_session: Option<McpSessionGrant>,
 }
 
 impl PolicyBinding {
@@ -364,8 +370,19 @@ impl PolicyBinding {
         profile_root: &Path,
         on_change: Option<Box<dyn Fn(&PolicyBinding) + Send + Sync>>,
     ) -> Self {
+        Self::with_mcp_session(policy, inventory, profile_root, on_change, None)
+    }
+
+    /// Bind as `new` does, holding the host's `mcp_session` grant in memory with the binding.
+    pub fn with_mcp_session(
+        policy: ExecutionPolicy,
+        inventory: Inventory,
+        profile_root: &Path,
+        on_change: Option<Box<dyn Fn(&PolicyBinding) + Send + Sync>>,
+        mcp_session: Option<McpSessionGrant>,
+    ) -> Self {
         let state = if inventory.required_missing() { BindingState::Unavailable } else { BindingState::Active };
-        Self(Arc::new(Bound {
+        let bound = Arc::new(Bound {
             policy_digest: policy.digest(),
             configuration: configuration_fingerprint(profile_root),
             profile_root: profile_root.to_owned(),
@@ -373,24 +390,46 @@ impl PolicyBinding {
             inventory,
             state: RwLock::new(state),
             on_change,
-        }))
+            mcp_session,
+        });
+        Self { bound, turn: None }
+    }
+
+    /// This binding as one admitted turn holds it. Every view shares the binding's state.
+    pub fn for_turn(&self, turn: &str, origin: CallOrigin) -> Self {
+        Self { bound: self.bound.clone(), turn: Some(TurnIdentity { turn: turn.to_owned(), origin }) }
+    }
+
+    /// The view a delegated child of this turn holds: the same turn, marked as delegated.
+    pub fn delegated(&self) -> Self {
+        let turn = self.turn.as_ref().map(|turn| TurnIdentity { turn: turn.turn.clone(), origin: CallOrigin::Delegated });
+        Self { bound: self.bound.clone(), turn }
+    }
+
+    pub fn turn(&self) -> Option<&TurnIdentity> {
+        self.turn.as_ref()
+    }
+
+    /// What this view presents to the bound MCP endpoint, if the host granted one.
+    pub(crate) fn mcp_session(&self) -> Option<McpSession> {
+        self.bound.mcp_session.as_ref().map(|grant| McpSession::for_turn(self, grant))
     }
 
     pub fn policy(&self) -> &ExecutionPolicy {
-        &self.0.policy
+        &self.bound.policy
     }
 
     pub fn inventory(&self) -> &Inventory {
-        &self.0.inventory
+        &self.bound.inventory
     }
 
     pub fn state(&self) -> BindingState {
-        *self.0.state.read().unwrap_or_else(|poisoned| poisoned.into_inner())
+        *self.bound.state.read().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     fn transition(&self, next: BindingState, notify: bool) {
         let changed = {
-            let mut state = self.0.state.write().unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut state = self.bound.state.write().unwrap_or_else(|poisoned| poisoned.into_inner());
             // Revocation is final, and the first invalidation reason is kept.
             if matches!(*state, BindingState::Revoked) || (matches!(*state, BindingState::Invalidated(_)) && next != BindingState::Revoked) {
                 false
@@ -401,7 +440,7 @@ impl PolicyBinding {
                 false
             }
         };
-        if changed && notify && let Some(on_change) = &self.0.on_change {
+        if changed && notify && let Some(on_change) = &self.bound.on_change {
             on_change(self);
         }
     }
@@ -425,7 +464,7 @@ impl PolicyBinding {
     /// Whether the binding still admits work, after checking that the profile's
     /// tool configuration has not changed since it was bound.
     pub fn admits_work(&self) -> std::result::Result<(), BindingState> {
-        if self.state() == BindingState::Active && configuration_fingerprint(&self.0.profile_root) != self.0.configuration {
+        if self.state() == BindingState::Active && configuration_fingerprint(&self.bound.profile_root) != self.bound.configuration {
             self.invalidate("configuration_changed");
         }
         match self.state() {
@@ -438,12 +477,12 @@ impl PolicyBinding {
     /// this source, and its definition is the one that was bound.
     pub(crate) fn admit_call(&self, name: &str, source: Option<&str>, spec: Option<&Value>) -> std::result::Result<(), &'static str> {
         self.admits_work().map_err(BindingState::refusal)?;
-        let grant = self.0.policy.grant(name).ok_or("policy_denied")?;
+        let grant = self.bound.policy.grant(name).ok_or("policy_denied")?;
         if source != Some(grant.source.as_str()) {
             return Err("policy_denied");
         }
         let digest = spec.map(digest_value);
-        let bound = self.0.inventory.tools.iter().find(|tool| tool.name == name);
+        let bound = self.bound.inventory.tools.iter().find(|tool| tool.name == name);
         match (bound, digest) {
             (Some(bound), Some(digest)) if bound.schema_digest == digest => Ok(()),
             (Some(_), _) => {
@@ -462,7 +501,7 @@ impl PolicyBinding {
 
     /// Whether a granted name may still run after an approval wait.
     pub(crate) fn still_admits(&self, name: &str) -> bool {
-        self.admits_work().is_ok() && self.0.policy.grant(name).is_some()
+        self.admits_work().is_ok() && self.bound.policy.grant(name).is_some()
     }
 
     /// Keep only granted definitions whose live schemas match the binding. The
@@ -483,9 +522,9 @@ impl PolicyBinding {
     /// The authenticated session metadata the host reads back.
     pub fn report(&self) -> Value {
         let state = self.state();
-        let policy = &self.0.policy;
-        let inventory = &self.0.inventory;
-        json!({
+        let policy = &self.bound.policy;
+        let inventory = &self.bound.inventory;
+        let mut report = json!({
             "extension": EXTENSION,
             "state": state.name(),
             "reason": state.reason(),
@@ -496,14 +535,18 @@ impl PolicyBinding {
             "profile": policy.profile,
             "session": policy.session,
             "gateway_generation": policy.gateway_generation,
-            "policy_digest": self.0.policy_digest,
+            "policy_digest": self.bound.policy_digest,
             "inventory_digest": inventory.digest(),
             "empty": inventory.tools.is_empty(),
             "tools": inventory.tools,
             "withheld": inventory.withheld,
             "missing": inventory.missing,
             "discovery_errors": inventory.discovery_errors,
-        })
+        });
+        if let Some(grant) = &self.bound.mcp_session {
+            report["mcp_session"] = grant.report();
+        }
+        report
     }
 }
 
@@ -571,12 +614,14 @@ pub(crate) fn refusal_result(reason: &str) -> Value {
 
 /// Connect the MCP servers a turn may use and name the source of each.
 /// Without a policy this is the ambient profile behavior. With one, a server
-/// is contacted only if the policy grants a tool from its source.
+/// is contacted only if the policy grants a tool from its source. A host
+/// `mcp_session` grant is presented to the profile endpoint only.
 pub(crate) async fn connect_mcp(
     profile_root: &Path,
     settings: &crate::settings::ProfileSettings,
     runtime: Option<&Arc<crate::plugins::PluginRuntime>>,
     policy: Option<&ExecutionPolicy>,
+    mcp_session: Option<McpSession>,
     events: Option<&async_channel::Sender<crate::Event>>,
 ) -> (Vec<crate::mcp::Mcp>, BTreeMap<String, String>, Vec<DiscoveryError>) {
     let mut servers = Vec::new();
@@ -584,7 +629,7 @@ pub(crate) async fn connect_mcp(
     let mut errors = Vec::new();
     let wants_profile = policy.is_none_or(|policy| policy.grants_source("mcp:profile"));
     if wants_profile && settings.connect_profile_mcp() {
-        match crate::connector::connect(profile_root).await {
+        match crate::connector::connect_for(profile_root, mcp_session).await {
             Ok(Some(server)) => {
                 if let Some(owner) = server.owner() {
                     sources.insert(owner.to_owned(), "mcp:profile".to_owned());
@@ -649,6 +694,18 @@ pub async fn resolve_inventory(
     policy: &ExecutionPolicy,
     context: InventoryContext,
 ) -> Result<Inventory> {
+    resolve_inventory_for(profile_root, runtime, policy, context, None).await
+}
+
+/// Resolve the inventory as `resolve_inventory` does, presenting the host's `mcp_session`
+/// grant to the profile endpoint so it lists what this session may use.
+pub async fn resolve_inventory_for(
+    profile_root: &Path,
+    runtime: Option<&Arc<crate::plugins::PluginRuntime>>,
+    policy: &ExecutionPolicy,
+    context: InventoryContext,
+    mcp_session: Option<&McpSessionGrant>,
+) -> Result<Inventory> {
     let settings = crate::settings::ProfileSettings::load(profile_root).context("Could not read profile settings")?;
     let notes = settings.memory_config(false, context.native_enrolled);
     let memory = if notes.memory_enabled || notes.user_profile_enabled {
@@ -660,7 +717,8 @@ pub async fn resolve_inventory(
         .into_iter()
         .filter_map(|(owner, spec)| source_of(owner, &BTreeMap::new()).map(|source| (source, spec)))
         .collect();
-    let (mut servers, sources, errors) = connect_mcp(profile_root, &settings, runtime, Some(policy), None).await;
+    let presented = mcp_session.map(|grant| McpSession::for_discovery(policy, grant));
+    let (mut servers, sources, errors) = connect_mcp(profile_root, &settings, runtime, Some(policy), presented, None).await;
     for server in &servers {
         let Some(source) = server.owner().and_then(|owner| sources.get(owner)) else { continue };
         if !server.current(profile_root, &settings) {

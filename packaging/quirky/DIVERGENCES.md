@@ -33,6 +33,28 @@ The `execution-policy-v1` contract, merged from the fork's policy work. The mana
 - `crates/gateway/tests/session_policy.rs`, `crates/gateway/tests/fixtures/execution-policy-v1.json`: the contract tests and conformance vectors.
 - `.github/workflows/execution-policy.yml`: the policy workflow for its own branches.
 
+## Session identity on MCP calls
+
+The `mcp-session-binding-v1` extension. Without an `mcp_session` grant on `session.policy.bind`, profile MCP requests are unchanged.
+
+- `crates/engine/src/mcp_session.rs`, `crates/engine/src/mcp_session/transport_tests.rs`: the grant, its in-memory capability, the session and call headers and the transport tests.
+- `crates/engine/src/execution_policy.rs`, `crates/engine/src/lib.rs`, `crates/engine/src/subagents.rs`: a binding holds the grant and gives each admitted turn and delegated child its own view.
+- `crates/engine/src/mcp.rs`, `crates/engine/src/mcp/http.rs`, `crates/engine/src/connector.rs`: the headers go only to the bound profile endpoint, every request rechecks the binding, and a bound endpoint gets no batching, hooks, model `_meta` or URLs in errors.
+- `crates/gateway/src/session_policy.rs`, `crates/gateway/src/lib.rs`: grant validation and one-time capabilities on `session.policy.bind`, the turn view at admission, and the `runtime.describe` member.
+- `crates/gateway/tests/mcp_session.rs`, `crates/gateway/tests/fixtures/mcp-session-binding-v1.json`: the two-session integration test and conformance vectors.
+
+## Hard spending budgets
+
+The `quirky-spend-grant-v1` contract agreed with Quirky's Messages relay. The engine change compiles into every build but does nothing until a gateway gives a turn a grant or puts the process in hard-budget mode, which only a managed build launched with `QUIRKY_SPEND_RELAY` does. A standard build refuses a `spend_grant` where upstream ignored the unknown field.
+
+- `crates/engine/src/spend_grant.rs`, `crates/engine/src/spend_grant/tests.rs`: grants, the relay, per-call attribution headers and the decision whether a model request may be sent.
+- `crates/engine/src/provider.rs`, `crates/engine/src/provider/tests.rs`: every model request asks that decision before any connection, each attempt carries the headers, and a relay refusal is terminal.
+- `crates/engine/src/context.rs`, `crates/engine/src/lib.rs`, `crates/engine/src/subagents.rs`, `crates/engine/src/subagents/execution.rs`: compaction, the turn's own call and delegated children are attributed, fallback is off and background children are refused under a grant.
+- `crates/engine/tests/spend_grant.rs`: engine turns in hard-budget mode against a relay fixture.
+- `crates/gateway/src/spend_budget.rs`, `crates/gateway/src/spend_budget/tests.rs`, `crates/gateway/src/authority.rs`, `crates/gateway/src/lib.rs`, `crates/gateway/src/owner/cli.rs`: launch mode, `runtime.describe`, and binding a grant to the admission it creates.
+- `crates/gateway/tests/spend_grant.rs`, `crates/gateway/tests/fixtures/quirky-spend-grant-v1.json`: the managed gateway process test and the shared wire fixture, copied verbatim from Quirky's `src/main/mercury/__fixtures__/spend-grant-v1.json` at `f96e1a80da1856e8eac2790af5246d44aede844d`.
+- `.github/workflows/spend-grant.yml`: the spend grant workflow for its own branches.
+
 ## Native memory and reviewed skills
 
 Owner controls for notes memory (`memory-notes-v1`) and reviewed skills (`skill-transfer-v1`), for Avatar and Bots running as independent owners. Upstream behavior is unchanged except where listed.
@@ -54,4 +76,4 @@ Owner controls for notes memory (`memory-notes-v1`) and reviewed skills (`skill-
 ## Documentation
 
 - `docs/quirky-managed-build.md`: the managed build contract.
-- `docs/INDEX.md`, `docs/development.md`, `docs/verification.md`, `crates/gateway/README.md`: links to it and the managed memory behavior.
+- `docs/INDEX.md`, `docs/development.md`, `docs/verification.md`, `crates/gateway/README.md`: links to it, the managed memory behavior and hard spending budgets.
