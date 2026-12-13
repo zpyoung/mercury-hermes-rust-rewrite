@@ -1,9 +1,10 @@
 name: Execution policy
-# Proof for the host-issued session execution policy (execution-policy-v1) on Apple Silicon, with
+# Proof for the host-issued session execution policy (execution-policy-v1) and MCP session binding
+# (mcp-session-binding-v1) on Apple Silicon, with
 # the standard feature set. Packaging and the managed build are proved by their own workflows.
 on:
   push:
-    branches: ['mercury/997-*']
+    branches: ['mercury/997-*', 'mercury/1001-*']
   workflow_dispatch:
 permissions:
   contents: read
@@ -33,12 +34,15 @@ jobs:
             cargo --version
             sw_vers
           } | tee -a "$GITHUB_STEP_SUMMARY"
-      - name: Engine policy, offered-tool, MCP, delegation and pinned-tool tests
+      - name: Engine policy, MCP session, offered-tool, MCP, delegation and pinned-tool tests
         run: |
-          cargo test --locked -p hermes-engine --lib --no-fail-fast -- execution_policy offered_tools streamable_http subagents pinned_tool
+          cargo test --locked -p hermes-engine --lib --no-fail-fast -- execution_policy mcp_session offered_tools streamable_http subagents pinned_tool
           cargo test --locked -p hermes-engine --test execution_policy --no-fail-fast
       - name: Gateway execution policy integration tests
         run: cargo test --locked -p hermes-gateway --test session_policy --no-fail-fast -- --nocapture
+      - name: Gateway MCP session binding integration tests
+        if: ${{ !cancelled() }}
+        run: cargo test --locked -p hermes-gateway --test mcp_session --no-fail-fast -- --nocapture
       # The policy steps above ran with no Python. The upstream core suite covers Python cron
       # scripts and Python memory, so it gets the pinned runtime the Build workflow uses.
       - name: Fetch the pinned Python runtime and build the Python host for upstream suites

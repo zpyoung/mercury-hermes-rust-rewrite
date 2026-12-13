@@ -33,6 +33,16 @@ The `execution-policy-v1` contract, merged from the fork's policy work. The mana
 - `crates/gateway/tests/session_policy.rs`, `crates/gateway/tests/fixtures/execution-policy-v1.json`: the contract tests and conformance vectors.
 - `.github/workflows/execution-policy.yml`: the policy workflow for its own branches.
 
+## Session identity on MCP calls
+
+The `mcp-session-binding-v1` extension. Without an `mcp_session` grant on `session.policy.bind`, profile MCP requests are unchanged.
+
+- `crates/engine/src/mcp_session.rs`, `crates/engine/src/mcp_session/transport_tests.rs`: the grant, its in-memory capability, the session and call headers and the transport tests.
+- `crates/engine/src/execution_policy.rs`, `crates/engine/src/lib.rs`, `crates/engine/src/subagents.rs`: a binding holds the grant and gives each admitted turn and delegated child its own view.
+- `crates/engine/src/mcp.rs`, `crates/engine/src/mcp/http.rs`, `crates/engine/src/connector.rs`: the headers go only to the bound profile endpoint, every request rechecks the binding, and a bound endpoint gets no batching, hooks, model `_meta` or URLs in errors.
+- `crates/gateway/src/session_policy.rs`, `crates/gateway/src/lib.rs`: grant validation and one-time capabilities on `session.policy.bind`, the turn view at admission, and the `runtime.describe` member.
+- `crates/gateway/tests/mcp_session.rs`, `crates/gateway/tests/fixtures/mcp-session-binding-v1.json`: the two-session integration test and conformance vectors.
+
 ## Hard spending budgets
 
 The `quirky-spend-grant-v1` contract agreed with Quirky's Messages relay. The engine change compiles into every build but does nothing until a gateway gives a turn a grant or puts the process in hard-budget mode, which only a managed build launched with `QUIRKY_SPEND_RELAY` does. A standard build refuses a `spend_grant` where upstream ignored the unknown field.
