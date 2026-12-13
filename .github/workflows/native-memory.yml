@@ -38,10 +38,12 @@ jobs:
         run: |
           cargo test --locked -p hermes-engine --lib --no-fail-fast -- memory:: managed_skills managed_skill_tool managed::
       - name: Gateway notes, review and refusal methods
+        if: ${{ !cancelled() }}
         run: |
           cargo test --locked -p hermes-gateway-core --lib --no-fail-fast -- \
             notes_memory skill_reviews methods::tests stock_plugins python_memory::only_a_managed_build
       - name: Two independent owners, restart, pinning, transfer and denied tools
+        if: ${{ !cancelled() }}
         run: cargo test --locked -p hermes-gateway --test native_memory --no-fail-fast -- --nocapture
       - name: Gateway suites at the changed boundary
         if: ${{ !cancelled() }}
