@@ -231,14 +231,27 @@ struct Gateway {
     endpoint: Value,
     home: PathBuf,
     output: JoinHandle<String>,
+    parent: Option<tokio::process::ChildStdin>,
 }
 
 impl Gateway {
     async fn start(home: &Path, model: &Model, required: bool) -> Self {
+        Self::launch(home, model, required, false).await
+    }
+
+    /// Start a managed owner whose lifetime follows this test's end of standard input.
+    async fn start_with_parent(home: &Path, model: &Model) -> Self {
+        Self::launch(home, model, true, true).await
+    }
+
+    async fn launch(home: &Path, model: &Model, required: bool, parent: bool) -> Self {
         let mut command = Command::new(env!("CARGO_BIN_EXE_hermes-gateway"));
         command.args(["gateway", "run", "--port", "0", "--data-dir"]).arg(home);
         if required {
             command.args(["--require-execution-policy", "--host-key-stdin"]);
+        }
+        if parent {
+            command.args(["--parent-lifetime-stdin", "--parent-grace-seconds", "20"]);
         }
         let mut process = command
             .env("HERMES_RUST_BASE_URL", format!("http://{}/v1", model.address))
@@ -257,8 +270,9 @@ impl Gateway {
         let mut stdin = process.stdin.take().unwrap();
         if required {
             stdin.write_all(format!("{HOST_KEY}\n").as_bytes()).await.unwrap();
+            stdin.flush().await.unwrap();
         }
-        drop(stdin);
+        let parent = if parent { Some(stdin) } else { drop(stdin); None };
         let mut line = String::new();
         let mut stdout = BufReader::new(process.stdout.take().unwrap());
         timeout(Duration::from_secs(60), stdout.read_line(&mut line))
@@ -276,7 +290,7 @@ impl Gateway {
             eprint!("{errors}");
             format!("{line}{rest}{errors}")
         });
-        Self { process, endpoint, home: home.to_owned(), output }
+        Self { process, endpoint, home: home.to_owned(), output, parent }
     }
 
     fn http_url(&self) -> String {
@@ -301,6 +315,18 @@ impl Gateway {
         connected
     }
 
+
+    /// Close the launcher's end of standard input, as a crashed launcher would.
+    fn lose_parent(&mut self) {
+        drop(self.parent.take().expect("started with a parent lifetime"));
+    }
+
+    /// Wait for the owner to exit on its own and return its status and output.
+    async fn exited(mut self) -> (std::process::ExitStatus, String) {
+        let status = timeout(Duration::from_secs(60), self.process.wait()).await.expect("owner did not exit").unwrap();
+        let output = timeout(Duration::from_secs(10), self.output).await.expect("gateway output stayed open").unwrap();
+        (status, output)
+    }
 
     /// Stop the owner and return everything it printed.
     async fn stop(mut self) -> String {
@@ -829,4 +855,78 @@ fn conformance_fixtures_match_the_canonical_digests() {
         assert_eq!(canonical_json(&case["definition"]), case["canonical"].as_str().unwrap(), "{}", case["name"]);
         assert_eq!(digest_value(&case["definition"]), case["digest"].as_str().unwrap(), "{}", case["name"]);
     }
+}
+
+#[tokio::test]
+async fn a_lost_launcher_drains_the_owner_without_duplicating_admissions() {
+    let model = Model::start().await;
+    let home = TempDir::new().unwrap();
+    let work = TempDir::new().unwrap();
+    settings(home.path(), json!({}));
+
+    // A launcher that dies before sending the key leaves no owner behind.
+    let missing = tokio::process::Command::new(env!("CARGO_BIN_EXE_hermes-gateway"))
+        .args(["gateway", "run", "--port", "0", "--require-execution-policy", "--host-key-stdin", "--parent-lifetime-stdin", "--data-dir"])
+        .arg(home.path())
+        .env("HERMES_RUST_BASE_URL", format!("http://{}/v1", model.address))
+        .env("HERMES_RUST_MODEL", "policy-fixture")
+        .env_remove("HERMES_GATEWAY_EXECUTION_POLICY")
+        .stdin(std::process::Stdio::null())
+        .output();
+    let missing = timeout(Duration::from_secs(60), missing).await.expect("an owner without a key kept running").unwrap();
+    assert!(!missing.status.success());
+    assert!(missing.stdout.is_empty(), "it published a listener: {}", String::from_utf8_lossy(&missing.stdout));
+    assert!(owner::discover(home.path()).await.unwrap().is_none());
+
+    let mut gateway = Gateway::start_with_parent(home.path(), &model).await;
+    let mut host = gateway.host().await;
+    let described = host.describe().await;
+    let sid = host.session(work.path(), "parented").await;
+    host.bind(&sid, policy(&described, &sid, 1, json!([{"name":"write_file","source":"builtin"}]))).await;
+    let text = format!("[hold] [parented] {}", write("parented.txt"));
+    let first = host.ok("prompt.submit", json!({"session_id":sid,"submission_id":"parented-1","text":text})).await;
+    timeout(Duration::from_secs(30), model.hold.arrived.notified()).await.expect("the turn never reached the model");
+
+    // The launcher dies: intake is fenced at once, the admitted turn still settles.
+    gateway.lose_parent();
+    let control = owner::discover(home.path()).await.unwrap().unwrap().with_host_key(HostKey::new(HOST_KEY).unwrap());
+    let draining = timeout(Duration::from_secs(10), async {
+        loop {
+            let readiness = control.readiness().await.unwrap();
+            if readiness["accepting_work"] == false {
+                return readiness;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }).await.expect("the owner kept accepting work after its launcher closed");
+    assert_eq!(draining["state"], "draining", "{draining}");
+    let fenced = host.refused("prompt.submit", json!({"session_id":sid,"submission_id":"parented-2","text":write("fenced.txt")})).await;
+    assert_eq!(fenced.reason(), Some("owner_draining"));
+    model.hold.release.notify_one();
+    let reply = host.event("message.complete", |_| true).await["payload"].clone();
+    assert_eq!(reply["status"], "complete", "{reply}");
+    drop(host);
+    let (status, output) = gateway.exited().await;
+    assert!(status.success(), "{status:?}: {output}");
+    assert!(output.contains("The launcher closed standard input"), "{output}");
+    assert!(owner::discover(home.path()).await.unwrap().is_none(), "the owner left a live endpoint");
+    assert!(work.path().join("parented.txt").exists());
+    assert!(!work.path().join("fenced.txt").exists());
+
+    // After a restart the settled submission reconciles to its receipt and runs nothing again.
+    let asked = |model: &Model| model.asked("[parented]").into_iter()
+        .filter(|request| request["messages"].as_array().and_then(|messages| messages.last()).is_some_and(|message| message["role"] == "user"))
+        .count();
+    assert_eq!(asked(&model), 1);
+    let gateway = Gateway::start(home.path(), &model, true).await;
+    let host = gateway.host().await;
+    host.ok("session.resume", json!({"session_id":sid})).await;
+    let again = host.ok("prompt.submit", json!({"session_id":sid,"submission_id":"parented-1","text":text})).await;
+    assert_eq!(again["admission_id"], first["admission_id"], "{again}");
+    let refused = host.refused("prompt.submit", json!({"session_id":sid,"submission_id":"parented-2","text":write("fenced.txt")})).await;
+    assert_eq!(refused.reason(), Some("policy_required"), "the fenced submission was never admitted");
+    assert_eq!(asked(&model), 1, "the settled turn reached the model again");
+    assert!(!work.path().join("fenced.txt").exists());
+    drop(host);
+    gateway.stop().await;
 }

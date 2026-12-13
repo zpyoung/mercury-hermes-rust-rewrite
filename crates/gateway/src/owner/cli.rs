@@ -47,6 +47,8 @@ pub async fn serve(
     let mut hosted_rooms = false;
     let mut require_execution_policy = false;
     let mut host_key_stdin = false;
+    let mut parent_lifetime = false;
+    let mut parent_grace = crate::drain::DEFAULT_GRACE;
     let mut bound_provider = false;
     let mut token_file = None;
     let mut args = args.into_iter().peekable();
@@ -85,6 +87,13 @@ pub async fn serve(
             "--hosted-rooms" => hosted_rooms = true,
             "--require-execution-policy" => require_execution_policy = true,
             "--host-key-stdin" => host_key_stdin = true,
+            "--parent-lifetime-stdin" => parent_lifetime = true,
+            "--parent-grace-seconds" => {
+                let seconds = args.next().context("--parent-grace-seconds requires a duration")?
+                    .parse().context("Invalid grace period")?;
+                parent_grace = Duration::from_secs(seconds);
+                crate::drain::validate_grace(parent_grace)?;
+            }
             "--bound-provider-env" => bound_provider = true,
             "--port" => {
                 port = args
@@ -123,7 +132,7 @@ pub async fn serve(
             }
             "--help" | "-h" => {
                 println!(
-                    "Hermes Rust gateway\n\nUsage: hermes-gateway [--host 127.0.0.1] [--port 8765] [--data-dir PATH] [--token-file PATH] [--allow-remote --tls-cert PATH --tls-key PATH] [--hosted-rooms] [--require-execution-policy --host-key-stdin]\n       hermes-gateway client --url URL [--token TOKEN] [--token-file PATH] [--tls-ca PATH | --accept-cert] [--method NAME] [--params JSON]\n\nProvider: HERMES_RUST_BASE_URL, HERMES_RUST_MODEL, HERMES_RUST_API_KEY\nSet HERMES_RUST_PROVIDER_KIND=cliproxyapi for a CLIProxyAPI endpoint. Optional settings use HERMES_RUST_CLIPROXYAPI_SETTINGS JSON.\nAuthentication: HERMES_RUST_GATEWAY_TOKEN or a private generated token file\nRemote mode: --allow-remote requires a non-loopback --host, --tls-cert, --tls-key, and HERMES_DASHBOARD_SESSION_TOKEN or dashboard basic auth\nClient token: HERMES_DASHBOARD_SESSION_TOKEN or HERMES_GATEWAY_TOKEN\nHosted rooms require --hosted-rooms.\n--require-execution-policy (or HERMES_GATEWAY_EXECUTION_POLICY=required) runs no turn without a host-issued session policy; it needs --host-key-stdin, whose first input line is the key the host presents to the control socket.\nSupports a documented subset of Hermes' legacy and hermes-gateway-v1 WebSocket protocols.\nUse rpc.discover for the supported method list.\nUse hermes-gateway gateway skills --help for managed skill reviews.\nUse hermes-gateway gateway telegram --help for headless Telegram.\nUse gateway password --help for published sign-in.\nUse gateway status for private readiness and gateway drain to settle work before restart. Ctrl-C or SIGTERM shuts down immediately."
+                    "Hermes Rust gateway\n\nUsage: hermes-gateway [--host 127.0.0.1] [--port 8765] [--data-dir PATH] [--token-file PATH] [--allow-remote --tls-cert PATH --tls-key PATH] [--hosted-rooms] [--require-execution-policy --host-key-stdin [--parent-lifetime-stdin [--parent-grace-seconds 0-60]]]\n       hermes-gateway client --url URL [--token TOKEN] [--token-file PATH] [--tls-ca PATH | --accept-cert] [--method NAME] [--params JSON]\n\nProvider: HERMES_RUST_BASE_URL, HERMES_RUST_MODEL, HERMES_RUST_API_KEY\nSet HERMES_RUST_PROVIDER_KIND=cliproxyapi for a CLIProxyAPI endpoint. Optional settings use HERMES_RUST_CLIPROXYAPI_SETTINGS JSON.\nAuthentication: HERMES_RUST_GATEWAY_TOKEN or a private generated token file\nRemote mode: --allow-remote requires a non-loopback --host, --tls-cert, --tls-key, and HERMES_DASHBOARD_SESSION_TOKEN or dashboard basic auth\nClient token: HERMES_DASHBOARD_SESSION_TOKEN or HERMES_GATEWAY_TOKEN\nHosted rooms require --hosted-rooms.\n--require-execution-policy (or HERMES_GATEWAY_EXECUTION_POLICY=required) runs no turn without a host-issued session policy; it needs --host-key-stdin, whose first input line is the key the host presents to the control socket.\nSupports a documented subset of Hermes' legacy and hermes-gateway-v1 WebSocket protocols.\nUse rpc.discover for the supported method list.\nUse hermes-gateway gateway skills --help for managed skill reviews.\nUse hermes-gateway gateway telegram --help for headless Telegram.\nUse gateway password --help for published sign-in.\nUse gateway status for private readiness and gateway drain to settle work before restart. Ctrl-C or SIGTERM shuts down immediately."
                 );
                 println!(
                     "\nUse hermes-gateway [gateway] chat --help for terminal chat.\nUse hermes-gateway [gateway] admin --help for owner administration."
@@ -164,6 +173,7 @@ pub async fn serve(
     if require_execution_policy {
         config.execution_policy = crate::ExecutionPolicyMode::Required;
     }
+    ensure!(!parent_lifetime || host_key_stdin, "--parent-lifetime-stdin needs --host-key-stdin");
     if host_key_stdin {
         config.host_key = Some(crate::HostKey::from_stdin()?);
     }
@@ -198,6 +208,9 @@ pub async fn serve(
     let ctrl = tokio_util::sync::CancellationToken::new();
     let shared = gateway.shared.clone();
     let shutdown = shared.shutdown.clone();
+    if parent_lifetime {
+        watch_parent_lifetime(shared.clone(), parent_grace)?;
+    }
     let service = serve_control(control, &root, shared, ctrl.clone());
     let cause = tokio::select! {
         result = service => result,
@@ -207,6 +220,35 @@ pub async fn serve(
     };
     gateway.shutdown().await?;
     cause
+}
+
+/// Drain when the launcher's end of standard input closes. The key line was read
+/// through the same buffered `Stdin`, so nothing after it is lost to another reader.
+fn watch_parent_lifetime(shared: std::sync::Arc<crate::Shared>, grace: Duration) -> Result<()> {
+    let (gone, lost) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new().name("parent-lifetime".into()).spawn(move || {
+        use std::io::Read;
+        let mut stdin = std::io::stdin().lock();
+        let mut buffer = [0u8; 256];
+        loop {
+            match stdin.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(_) => continue,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+        let _ = gone.send(());
+    })?;
+    tokio::spawn(async move {
+        if lost.await.is_ok() {
+            eprintln!("The launcher closed standard input; draining for up to {}s before exit", grace.as_secs());
+            if let Err(error) = shared.start_drain(grace) {
+                eprintln!("Could not start the drain after the launcher closed: {error:#}");
+            }
+        }
+    });
+    Ok(())
 }
 
 async fn control(command: &str, mut args: impl Iterator<Item = String>) -> Result<()> {
