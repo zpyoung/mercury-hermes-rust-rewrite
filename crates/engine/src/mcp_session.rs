@@ -287,6 +287,9 @@ mod tests {
             parsed.capability().fingerprint(), description().to_string()] {
             assert!(!rendered.contains(CAPABILITY), "{rendered}");
         }
+        assert_eq!(format!("{:?}", parsed.capability()), "Capability(..)");
+        let rendered = format!("{parsed:?}");
+        assert!(rendered.starts_with("McpSessionGrant {") && rendered.contains("capability: Capability(..)"), "{rendered}");
         assert_eq!(parsed.report(), json!({"contract":"mcp-session-binding-v1","version":1}));
         assert!(!parsed.report().to_string().contains("4100"));
         assert_eq!(parsed.capability().fingerprint(), crate::execution_policy::digest_value(&json!(CAPABILITY)));
