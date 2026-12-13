@@ -11,6 +11,7 @@ This fork builds the Quirky managed gateway from upstream `itsflownium/mercury-h
 - `crates/engine/src/plugins.rs`: `python_host` and `python_hermes` find nothing, Python plugin installs are refused, and the Python plugin bridge isn't compiled in.
 - `crates/engine/src/plugins/runtime.rs`: Python plugin workers and the legacy bridge are refused before any process starts.
 - `crates/engine/src/plugins/updates.rs`: the remote plugin catalog isn't fetched.
+- `crates/engine/src/plugins/python_discovery_tests.rs`: standard-build tests for Python discovery, the legacy bridge and package installs, each case in its own process with fixture shell scripts in place of Python.
 - `crates/engine/src/plugin_worker.rs`, `crates/engine/src/mcp.rs`: a worker or stdio MCP server that would run Python is refused before spawning.
 - `crates/engine/src/cron/script.rs`: `.py` job scripts are refused, and a Python program in the script command is checked.
 - `crates/gateway/src/plugin_updates.rs`, `crates/gateway/src/lib.rs`: the plugin update loop doesn't start. `runtime.describe` and `--build-info` report the build, and refusals map to the `unsupported_capability` wire error.

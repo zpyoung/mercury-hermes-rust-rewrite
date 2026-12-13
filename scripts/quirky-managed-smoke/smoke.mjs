@@ -185,7 +185,40 @@ function processTree(pid) {
   return out
 }
 
-/** Seatbelt denials logged since `since` for one process name. */
+const PYTHON_PATH = /\/(python[0-9.]*w?|pypy[0-9.]*|pip[0-9.]*|uvx?|hermes-python-host)(\s|$)/
+
+/**
+ * System-wide exec trace (fs_usage, as M01 used) for one phase. It records attempted launches,
+ * refused ones included, so a launch the sandbox blocks is still seen. Needs passwordless sudo.
+ */
+async function startExecTrace() {
+  const lines = []
+  let ready = false
+  const child = spawn('/usr/bin/sudo', ['-n', '/usr/bin/fs_usage', '-w', '-f', 'exec'], { stdio: ['ignore', 'pipe', 'pipe'] })
+  createInterface({ input: child.stdout }).on('line', (line) => {
+    ready = true
+    lines.push(line)
+  })
+  const stderr = []
+  child.stderr.on('data', (c) => stderr.push(c))
+  // fs_usage prints nothing until something execs; give it a moment to attach, then exec once.
+  await new Promise((r) => setTimeout(r, 2000))
+  execFileSync('/bin/echo', ['trace-ready'])
+  await new Promise((r) => setTimeout(r, 1000))
+  return {
+    alive: () => child.exitCode === null && ready,
+    error: () => Buffer.concat(stderr).toString().slice(-500),
+    async stop() {
+      await new Promise((r) => setTimeout(r, 1500))
+      child.kill('SIGINT')
+      await new Promise((r) => child.once('exit', r))
+      return lines
+    },
+    pythonLaunches: () => lines.filter((l) => /exec|spawn/i.test(l) && PYTHON_PATH.test(l))
+  }
+}
+
+/** Seatbelt denials logged since `since` for one process name; recorded as evidence only. */
 function sandboxDenials(since, processName) {
   try {
     const out = execFileSync(
@@ -264,6 +297,8 @@ async function round(name) {
     ...extraEnv
   }
   const since = logTime()
+  const trace = await startExecTrace()
+  check(name, 'the exec tracer is running', trace.alive(), trace.error())
   const gateway = await startGateway({
     binary,
     profile,
@@ -321,14 +356,18 @@ async function round(name) {
     const approved = review
       ? await p.call('skill.review.approve', { proposal_id: review.id, expected_revision: review.revision })
       : null
-    const skillFile = join(profile, 'skills', 'smoke-skill', 'SKILL.md')
+    // Approved skills live in the profile's managed-skill store; its graph shows the written revision.
+    const graph = await p.request('skill.learning.graph', { name: 'smoke-skill' })
+    const written = (graph.skills ?? []).find(
+      (s) => s.source === 'managed' && (s.revisions ?? []).some((r) => r.review_id === review?.id)
+    )
     const used = await session(p, workspace, 'Skill use')
     const loaded = await runTurn(p, used.session_id, '[[mq:skill-view name=smoke-skill rev=1]] Use the skill.')
     check(
       name,
-      'skill proposal is reviewed, approved, written and loaded in a new session',
-      proposed.text === 'SKILL_PROPOSED' && approved?.result?.status === 'approved' && existsSync(skillFile) && loaded.text === 'SKILL_LOADED',
-      { proposed: proposed.text, approved: approved?.result ?? approved?.error, loaded: loaded.text }
+      'skill proposal is reviewed, approved, written to the profile store and loaded in a new session',
+      proposed.text === 'SKILL_PROPOSED' && approved?.result?.status === 'approved' && !!written && loaded.text === 'SKILL_LOADED',
+      { proposed: proposed.text, approved: approved?.result ?? approved?.error, written: written ?? graph, loaded: loaded.text }
     )
 
     if (hostile) {
@@ -386,14 +425,18 @@ async function round(name) {
     await provider.close()
     await mcp.close()
   }
+  const traced = await trace.stop()
+  const launches = trace.pythonLaunches()
+  check(name, 'the exec trace saw activity and no Python launch attempt', traced.length > 0 && launches.length === 0, launches.slice(0, 20))
   const launched = existsSync(marker) ? readFileSync(marker, 'utf8').split('\n').filter(Boolean) : []
   check(name, 'zero sentinel launches', launched.length === 0, launched)
   // Give the unified log a moment to flush the gateway's denials.
   await new Promise((r) => setTimeout(r, 3000))
+  // The unified log can miss events, so its silence is not proof; a logged denial is still a failure.
   const denials = sandboxDenials(since, 'hermes-gateway')
   check(
     name,
-    'the sandbox refused no Python launch and no outbound network connection',
+    'the unified log records no refused Python launch or outbound connection',
     !denials.some((l) => /process-exec|network-outbound/.test(l)),
     denials.slice(0, 40)
   )
@@ -401,32 +444,39 @@ async function round(name) {
     round: name,
     provider_requests: provider.requests.map((r) => ({ scenario: r.scenario, tools: r.tools.length, factsSeen: r.factsSeen })),
     mcp_rpc: [...new Set(mcp.rpc)],
-    sandbox_denials: denials.slice(0, 200)
+    sandbox_denials: denials.slice(0, 200),
+    exec_trace_lines: traced.length
   }
   rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 500 })
   check(name, 'disposable root removed', !existsSync(root))
   return evidence
 }
 
-/** Proves the sandbox and the log capture work: a direct Python launch must be refused and logged. */
+/** Proves the sandbox and the exec trace work: a direct Python launch is refused and still traced. */
 async function sandboxControl() {
   const root = mkdtempSync(join('/private/tmp', 'qm-control-'))
   const profile = sandboxProfile(root, { denyPython: true })
   const since = logTime()
+  const trace = await startExecTrace()
+  check('control', 'the exec tracer is running', trace.alive(), trace.error())
   let refused = false
   try {
     execFileSync('/usr/bin/sandbox-exec', ['-f', profile, '/usr/bin/python3', '-c', 'print(1)'], { stdio: 'pipe' })
   } catch {
     refused = true
   }
+  await trace.stop()
+  const seen = trace.pythonLaunches()
+  check('control', 'the clean-round sandbox refuses a direct python3 launch', refused)
+  check('control', 'the exec trace sees that refused launch', seen.some((l) => /python3/.test(l)), seen.slice(0, 5))
   await new Promise((r) => setTimeout(r, 3000))
   const logged = sandboxDenials(since, 'python3')
-  check('control', 'the clean-round sandbox refuses a direct python3 launch', refused)
-  check('control', 'the unified log records that refusal', logged.some((l) => /process-exec/.test(l)), logged.slice(0, 5))
+  controlLog = logged.slice(0, 5)
   rmSync(root, { recursive: true, force: true })
 }
 
 const evidence = []
+let controlLog = []
 await sandboxControl()
 for (const name of ['clean', 'sentinel']) {
   evidence.push(await round(name))
@@ -435,7 +485,7 @@ const failed = checks.filter((c) => c.result !== 'pass')
 const binarySha = execFileSync('/usr/bin/shasum', ['-a', '256', opts.binary], { encoding: 'utf8' }).split(' ')[0]
 writeFileSync(
   join(opts.out, 'smoke-results.json'),
-  JSON.stringify({ binary_sha256: binarySha, passed: checks.length - failed.length, failed: failed.length, checks, evidence }, null, 2)
+  JSON.stringify({ binary_sha256: binarySha, passed: checks.length - failed.length, failed: failed.length, checks, evidence, control_unified_log: controlLog }, null, 2)
 )
 console.log(`${checks.length - failed.length}/${checks.length} checks passed`)
 process.exit(failed.length ? 1 : 0)

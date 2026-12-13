@@ -6,16 +6,22 @@ on:
   push:
     branches: ['mercury/996-*', avatar-bots-mercury]
   workflow_dispatch:
+    inputs:
+      smoke_artifact_run:
+        description: Rerun only the packaged smoke against the verified unsigned artifact of this earlier run
+        required: false
+        default: ''
 permissions:
   contents: read
 concurrency:
-  group: quirky-managed-${{ github.ref }}
+  group: quirky-managed-${{ github.ref }}-${{ inputs.smoke_artifact_run || 'full' }}
   cancel-in-progress: true
 env:
   BUILD_SHA: ${{ github.sha }}
 jobs:
   managed-tests:
     name: Managed gate tests
+    if: ${{ !inputs.smoke_artifact_run }}
     runs-on: macos-15
     timeout-minutes: 150
     steps:
@@ -38,6 +44,7 @@ jobs:
 
   standard-tests:
     name: Standard build keeps upstream Python behavior
+    if: ${{ !inputs.smoke_artifact_run }}
     runs-on: macos-15
     timeout-minutes: 150
     steps:
@@ -63,6 +70,7 @@ jobs:
 
   build:
     name: Build replica ${{ matrix.replica }}
+    if: ${{ !inputs.smoke_artifact_run }}
     runs-on: macos-15
     timeout-minutes: 90
     strategy:
@@ -145,8 +153,12 @@ jobs:
   smoke:
     name: Packaged smoke, clean and with sentinel Python
     needs: verify
+    if: ${{ !cancelled() && (needs.verify.result == 'success' || inputs.smoke_artifact_run) }}
     runs-on: macos-15
     timeout-minutes: 30
+    permissions:
+      contents: read
+      actions: read
     steps:
       # Only the verifier and the smoke driver come from the checkout; nothing is compiled here.
       - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
@@ -160,10 +172,15 @@ jobs:
         with:
           name: quirky-managed-unsigned
           path: ${{ runner.temp }}/dist
+          run-id: ${{ inputs.smoke_artifact_run || github.run_id }}
+          github-token: ${{ github.token }}
       - name: Unpack after verifying
+        env:
+          # A rerun checks the earlier artifact against the commit its own manifest names.
+          EXPECTED_SHA: ${{ !inputs.smoke_artifact_run && env.BUILD_SHA || '' }}
         run: |
           archive=$(ls "$RUNNER_TEMP"/dist/*.tar.gz)
-          packaging/quirky/verify-archive.sh "$archive" "$archive.manifest.json" "$BUILD_SHA" "$RUNNER_TEMP/app"
+          packaging/quirky/verify-archive.sh "$archive" "$archive.manifest.json" "$EXPECTED_SHA" "$RUNNER_TEMP/app"
       - name: Run the smoke rounds
         run: |
           node --version
@@ -178,6 +195,7 @@ jobs:
   retain:
     name: Retain the qualified artifact and check the previous one
     needs: [managed-tests, standard-tests, smoke]
+    if: ${{ !inputs.smoke_artifact_run }}
     runs-on: macos-15
     timeout-minutes: 20
     permissions:
