@@ -1600,7 +1600,8 @@ mod tests {
         let gateway = Gateway::start(GatewayConfig::new(dir.path().join("data"), config)).await.unwrap();
         let shared = &gateway.shared;
         let local = peer(true);
-        let call = async |method: &str, params: Value| shared.dispatch(method, &params, &local).await;
+        // boxed so each call does not inline the whole dispatch future into this test's frame
+        let call = async |method: &str, params: Value| Box::pin(shared.dispatch(method, &params, &local)).await;
 
         let made = call("projects.create", json!({"name":"Design work","folders":[folder],"use":true})).await.unwrap();
         let id = made["project"]["id"].as_str().unwrap().to_owned();
@@ -1750,17 +1751,17 @@ mod tests {
         // Another authenticated client may look, and may not change the profile.
         let other = peer(false);
         for (method, params) in [("projects.create", json!({"folders":[folder]})), ("profiles.create", json!({"name":"x"})), ("cron.manage", json!({"action":"run","name":"a"})), ("session.delete", of())] {
-            assert!(shared.dispatch(method, &params, &other).await.is_err(), "{method}");
+            assert!(Box::pin(shared.dispatch(method, &params, &other)).await.is_err(), "{method}");
         }
-        assert!(shared.dispatch("projects.list", &json!({}), &other).await.is_ok());
-        assert!(shared.dispatch("skill.learning.graph", &json!({}), &other).await.is_err());
-        assert!(shared.dispatch("skill.curator.status", &json!({}), &other).await.is_err());
+        assert!(Box::pin(shared.dispatch("projects.list", &json!({}), &other)).await.is_ok());
+        assert!(Box::pin(shared.dispatch("skill.learning.graph", &json!({}), &other)).await.is_err());
+        assert!(Box::pin(shared.dispatch("skill.curator.status", &json!({}), &other)).await.is_err());
         for (method, params) in [
             ("memory.notes.list", json!({"target":"user"})), ("memory.notes.add", json!({"target":"user","text":"x"})),
             ("memory.notes.export", json!({"all":true})), ("skill.export", json!({"name":"method-fixture","expected_revision":revision})),
             ("skill.import", json!({"payload":payload,"expected_revision":null,"request_id":"import-3"})),
         ] {
-            let refused = shared.dispatch(method, &params, &other).await.err().unwrap_or_else(|| panic!("{method} was not private"));
+            let refused = Box::pin(shared.dispatch(method, &params, &other)).await.err().unwrap_or_else(|| panic!("{method} was not private"));
             assert_eq!(refused.code, 4403, "{method}");
         }
         assert_eq!(METHODS.len(), METHODS.iter().collect::<std::collections::BTreeSet<_>>().len());
