@@ -57,6 +57,10 @@ hermes-gateway gateway run --port 0 --data-dir <profile> --host-key-stdin --pare
 
 The wire contract and its conformance vectors are in [the gateway README](../crates/gateway/README.md) and [`execution-policy-v1.json`](../crates/gateway/tests/fixtures/execution-policy-v1.json).
 
+### Hard spending budgets
+
+A managed gateway can bound every model request with the host's spending limits. Quirky sets `HERMES_RUST_BASE_URL` to its loopback Messages relay, `HERMES_RUST_API_KEY` to the route token the relay accepts, and `QUIRKY_SPEND_RELAY` to the same URL as the base. The gateway then reports `"budget":{"contract":"quirky-spend-grant-v1","mode":"hard",...}` in `runtime.describe`, takes a `spend_grant` on each `prompt.submit` from the host, and sends model requests only to the relay, each carrying its admission's grant. A set `QUIRKY_SPEND_RELAY` that isn't a loopback HTTP Messages URL equal to the base stops startup. Without it the budget is `off` and the gateway runs as before, which is how the packaged smoke runs. The contract, its refusals and its headers are in [the gateway README](../crates/gateway/README.md#hard-spending-budgets), and [`quirky-spend-grant-v1.json`](../crates/gateway/tests/fixtures/quirky-spend-grant-v1.json) is the fixture both sides test against.
+
 ## Build the unsigned artifact
 
 On an Apple Silicon Mac with the Xcode command line tools, `jq` and `rustup`, from a clean checkout:
@@ -101,9 +105,9 @@ Signing runs only in Quirky's trusted CI, which holds the Developer ID and notar
 
 ## What CI runs
 
-The [Quirky managed build](../.github/workflows/quirky-managed.yml) workflow runs on pushes to `avatar-bots-mercury` and `mercury/996-*` branches, and on demand. Each job runs on macOS 15:
+The [Quirky managed build](../.github/workflows/quirky-managed.yml) workflow runs on pushes to `avatar-bots-mercury`, `mercury/996-*` and `mercury/1006-*` branches, and on demand. Each job runs on macOS 15:
 
-- `managed-tests` runs the gate tests with `--features quirky-managed`.
+- `managed-tests` runs the gate tests with `--features quirky-managed`, then launches the managed gateway in hard-budget and `off` modes against a relay fixture (`--test spend_grant`).
 - `standard-tests` runs the same gates in the standard build, which must refuse nothing, with the pinned CPython and a built `hermes-python-host` as upstream Build provisions them, so the Python cron and memory tests prove the stock routes still work. Only this job has Python.
 - Two `build` replicas build and package from different checkout paths on separate runners.
 - `verify` fails unless the two archives are byte-identical. It runs `verify-archive.sh`, [`check-divergences.sh`](../packaging/quirky/check-divergences.sh) and [`negative-tests.sh`](../packaging/quirky/negative-tests.sh), which damages good packages in 28 ways and fails unless each verifier refuses each one with the expected reason.

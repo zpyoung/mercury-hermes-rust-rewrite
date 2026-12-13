@@ -33,6 +33,18 @@ The `execution-policy-v1` contract, merged from the fork's policy work. The mana
 - `crates/gateway/tests/session_policy.rs`, `crates/gateway/tests/fixtures/execution-policy-v1.json`: the contract tests and conformance vectors.
 - `.github/workflows/execution-policy.yml`: the policy workflow for its own branches.
 
+## Hard spending budgets
+
+The `quirky-spend-grant-v1` contract agreed with Quirky's Messages relay. The engine change compiles into every build but does nothing until a gateway gives a turn a grant or puts the process in hard-budget mode, which only a managed build launched with `QUIRKY_SPEND_RELAY` does. A standard build refuses a `spend_grant` where upstream ignored the unknown field.
+
+- `crates/engine/src/spend_grant.rs`, `crates/engine/src/spend_grant/tests.rs`: grants, the relay, per-call attribution headers and the decision whether a model request may be sent.
+- `crates/engine/src/provider.rs`, `crates/engine/src/provider/tests.rs`: every model request asks that decision before any connection, each attempt carries the headers, and a relay refusal is terminal.
+- `crates/engine/src/context.rs`, `crates/engine/src/lib.rs`, `crates/engine/src/subagents.rs`, `crates/engine/src/subagents/execution.rs`: compaction, the turn's own call and delegated children are attributed, fallback is off and background children are refused under a grant.
+- `crates/engine/tests/spend_grant.rs`: engine turns in hard-budget mode against a relay fixture.
+- `crates/gateway/src/spend_budget.rs`, `crates/gateway/src/spend_budget/tests.rs`, `crates/gateway/src/authority.rs`, `crates/gateway/src/lib.rs`, `crates/gateway/src/owner/cli.rs`: launch mode, `runtime.describe`, and binding a grant to the admission it creates.
+- `crates/gateway/tests/spend_grant.rs`, `crates/gateway/tests/fixtures/quirky-spend-grant-v1.json`: the managed gateway process test and the shared wire fixture, copied verbatim from Quirky's `src/main/mercury/__fixtures__/spend-grant-v1.json` at `f96e1a80da1856e8eac2790af5246d44aede844d`.
+- `.github/workflows/spend-grant.yml`: the spend grant workflow for its own branches.
+
 ## Packaging and verification
 
 - `packaging/quirky/`: the build entrypoint, toolchain and compatibility pins, notice staging, manifest writer, package and signature verifiers, refusal cases, divergence and rollback checks, and this file.
@@ -42,4 +54,4 @@ The `execution-policy-v1` contract, merged from the fork's policy work. The mana
 ## Documentation
 
 - `docs/quirky-managed-build.md`: the managed build contract.
-- `docs/INDEX.md`, `docs/development.md`, `docs/verification.md`, `crates/gateway/README.md`: links to it and the managed memory behavior.
+- `docs/INDEX.md`, `docs/development.md`, `docs/verification.md`, `crates/gateway/README.md`: links to it, the managed memory behavior and hard spending budgets.

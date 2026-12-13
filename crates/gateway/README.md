@@ -288,6 +288,38 @@ The gateway contacts an MCP server only when a grant names its source, so a boun
 
 Binding the same revision again with an identical document revalidates an invalidated binding; a different document at the same revision is refused, and a revoked revision can't be reused. Bindings live only in the gateway process. A restart starts a new `authority_epoch`, so a resumed session is unbound and the host must bind it again. The binding is invalidated when the control-socket connection that bound it closes, after `config.set`, `reload.mcp` or `skills.reload`, when the profile's tool settings, `mcp-endpoint.json` or `plugins/installed.json` change by any route, and when a granted tool's definition changes. A delegated child holds its parent's binding and its own role limits, so it gets the intersection of both. Revoking stops new calls; an OS process a granted `terminal` call already started keeps running until it exits or is stopped. Inventory resolution assumes an attended native turn without Reliquary enrollment, so grant Reliquary-only memory tools with `"required": false`.
 
+## Hard spending budgets
+
+A `quirky-managed` gateway can run every model request through the host's loopback Messages relay, which reserves and settles each call against the host's limits. The extension is `quirky-spend-grant-v1`. Only a managed build lists it in `runtime.describe` `capabilities`, and it adds `"budget":{"contract":"quirky-spend-grant-v1","mode":"hard"|"off","call_kinds":["turn","compaction","delegate"],"refused_without_grant":[...],"supported_versions":[1]}`. A client that needs a hard budget must see `mode: "hard"` and version 1, and fail closed otherwise. A standard build lists neither and refuses a `spend_grant` with `spend_grant_unsupported`.
+
+### Launching in hard-budget mode
+
+Set `QUIRKY_SPEND_RELAY` to the relay's Messages URL and `HERMES_RUST_BASE_URL` to the same URL, then start `gateway run` with `--host-key-stdin` as usual. The relay must be plain `http://` on a loopback IP literal with an explicit port, with no credentials, query or fragment, and its path must end in `/messages`. A set value that breaks any of these rules, or differs from the provider URL, stops startup. Unset, the budget is `off` and the gateway behaves as before. `gateway host` doesn't read the variable, so its profiles stay `off`. The provider key (`HERMES_RUST_API_KEY`) goes to the relay as `x-api-key`; in Quirky's launch it's a route token the relay exchanges for the real key.
+
+### Grants
+
+`prompt.submit` takes an optional `spend_grant`: 1 to 128 visible ASCII characters, opaque to the gateway. Only the host's private native connection may send one, and only in hard mode. The gateway binds it in memory to the admission it creates, queued admissions included, and never writes it to a receipt, transcript, event, log, export or tool environment. A restart forgets every grant.
+
+| Refusal | Code | When |
+| --- | --- | --- |
+| `spend_grant_not_allowed` | `4400` | Any caller but the host's private native connection, including HTTP runs, sends a grant |
+| `spend_grant_invalid` | `4400` | The grant isn't 1 to 128 visible ASCII characters |
+| `spend_grant_conflict` | `4409` | A retried `submission_id` carries a grant other than the one it was admitted with, or a grant when it was admitted without one. An admission is never rebound |
+| `spend_grant_required` | `4403` | New native work arrives without a grant in hard mode. A recovered or still-queued admission whose grant a restart forgot ends with this error before any provider request |
+| `spend_grant_unsupported` | `4001` | The budget is `off`, the build is standard, or the conversation is a group, whose member turns would run without the grant |
+
+A retried `submission_id` without a grant reconciles to its receipt as before.
+
+### What reaches the relay
+
+Every Messages request of a granted admission carries `x-quirky-spend-grant`, `x-quirky-session` (the session ID), `x-quirky-admission` (the receipt's `admission_id`), `x-quirky-call-id`, `x-quirky-attempt-id` and `x-quirky-call-kind`. A call ID is a UUID for one logical model call and stays the same on its transport retry. An attempt ID is a fresh UUID for every HTTP request, retries included. The kind is `turn` for the admission's own model calls, `compaction` for summaries the turn writes to fit its context, and `delegate` for a delegated child's calls, which also carry `x-quirky-parent-call`: the call ID of the call whose tool request started the child. A nested child names its own parent's call. A request sent again after compaction is a new call.
+
+In hard mode a model request goes out only when it's one of those calls and targets exactly the relay URL on the Messages wire. Anything else is refused inside the engine before a connection opens: work with no grant (memory capture, titles, skill review and learning, session loops, webhooks, channels, Telegram, peers, HTTP runs, `llm.oneshot`, compaction outside a turn), a tool's or plugin's own model request made during a granted turn, and a granted call aimed at another provider. The turn fails with `spend_grant_required: ...` or `spend_route_refused: ...`. Provider fallback is off, redirects are never followed, and background delegation is refused because a child may not outlive its admission.
+
+A `403` whose `error.quirky_spend_refusal` holds a code ends the turn with `spend_refused: <code>`. It isn't retried, renewed or sent to another provider, and every later call of that admission is refused without a request, so a refused admission can't cause a retry storm. Other relay errors keep their usual handling, except that none can start a fallback.
+
+The shared wire contract is [`tests/fixtures/quirky-spend-grant-v1.json`](tests/fixtures/quirky-spend-grant-v1.json), copied verbatim from Quirky's `src/main/mercury/__fixtures__/spend-grant-v1.json`. Neither side changes it alone.
+
 ## Supported operations
 
 | Methods | Behavior |

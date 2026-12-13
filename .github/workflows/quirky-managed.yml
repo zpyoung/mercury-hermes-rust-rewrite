@@ -4,7 +4,7 @@ name: Quirky managed build
 # Push events only: a pull request's head commit reports this run, so it is not repeated.
 on:
   push:
-    branches: ['mercury/996-*', avatar-bots-mercury]
+    branches: ['mercury/996-*', 'mercury/1006-*', avatar-bots-mercury]
   workflow_dispatch:
     inputs:
       smoke_artifact_run:
@@ -42,6 +42,8 @@ jobs:
           tc=$(cat packaging/quirky/rust-toolchain)
           cargo "+$tc" test --locked -p hermes-gateway-core --features quirky-managed --lib --no-fail-fast -- \
             managed_build plugin_updates build_info_tests methods::tests::only_a_managed_build session_policy::tests
+      - name: Hard spending budgets, managed gateway process
+        run: cargo "+$(cat packaging/quirky/rust-toolchain)" test --locked -p hermes-gateway --features quirky-managed --test spend_grant --no-fail-fast
 
   standard-tests:
     name: Standard build keeps upstream Python behavior

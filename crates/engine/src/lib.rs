@@ -23,6 +23,7 @@ pub use hermes_warlock_tools::tool_specs as warlock_tool_specs;
 pub use hosted_effects::HostedEffectUnconfirmed;
 pub mod db;
 pub mod execution_policy;
+pub mod spend_grant;
 mod offered_tools;
 use offered_tools::{mcp_offered_specs, native_tool_specs};
 mod file_lock;
@@ -140,6 +141,9 @@ pub struct TurnControls {
     pub delegate_wire: Option<crate::cliproxyapi::Wire>,
     /// The host-issued binding this turn runs under; present, unlisted tools are neither offered nor run.
     pub execution_policy: Option<execution_policy::PolicyBinding>,
+    /// The admission's spending grant. Present, the turn's model calls go only to the spend relay,
+    /// carrying it, and no fallback provider is tried.
+    pub spend_grant: Option<spend_grant::TurnGrant>,
 }
 
 impl TurnControls {
@@ -609,8 +613,9 @@ impl Session {
                 reasoning: options.requires_reasoning(),
                 structured_output: false,
             };
-            let routes = match (controls.model_route_pinned, self.delegation_grant.as_ref().map(subagents::ChildGrant::may_fallback)) {
-                (false, None | Some(true)) => fallback::routes(&self.profile_root, &self.settings, self.child),
+            let unmetered = spend_grant::unmetered(controls.spend_grant.is_some());
+            let routes = match (controls.model_route_pinned, unmetered, self.delegation_grant.as_ref().map(subagents::ChildGrant::may_fallback)) {
+                (false, true, None | Some(true)) => fallback::routes(&self.profile_root, &self.settings, self.child),
                 _ => Vec::new(),
             };
             let mut fallbacks = fallback::Chain::new(original.clone(), options.clone(), routes)
@@ -656,7 +661,8 @@ impl Session {
             let model_turn = Box::pin(self.run_model(
                 index, provider, fallbacks, tried, python_memory, &events, &cancel, &controls,
             ));
-            plugin_worker::scope_route(route, execution_policy::scope(controls.execution_policy.clone(), model_turn)).await
+            let model_turn = execution_policy::scope(controls.execution_policy.clone(), model_turn);
+            plugin_worker::scope_route(route, spend_grant::scope(controls.spend_grant.clone(), model_turn)).await
         }).await;
         let result = match result {
             Ok(result) => result,
@@ -1090,7 +1096,7 @@ impl Session {
                 let mut streamed = false;
                 hosted_effects::check()?;
                 self.effective_route = Some(inference::effective_identity(&provider));
-                let reply = provider.stream_with_replay(request, advertised, continuation_route.as_deref(), |delta| {
+                let reply = spend_grant::turn_call(provider.stream_with_replay(request, advertised, continuation_route.as_deref(), |delta| {
                     streamed = true;
                     if let Some(Entry::Assistant { text, .. }) = self.history.turns[index].entries.last_mut() {
                         text.push_str(delta);
@@ -1101,7 +1107,7 @@ impl Session {
                         saved = Instant::now();
                     }
                     Ok(())
-                });
+                }));
                 let reply = {
                     tokio::pin!(reply);
                     loop {
@@ -1414,6 +1420,7 @@ impl Session {
                         grant: self.delegation_grant.clone(),
                         unattended: controls.unattended || self.scheduled,
                         policy: controls.execution_policy.clone(),
+                        spend_grant: spend_grant::delegation(),
                     };
                     let value = subagents::delegate(args, parent, events.clone(), cancel.clone()).await;
                     (true, value.to_string())
