@@ -838,6 +838,17 @@ mod tests {
         let grants = |count: usize| json!((0..count).map(|index| json!({"name":format!("tool_{index}"),"source":"builtin"})).collect::<Vec<_>>());
         assert_eq!(ExecutionPolicy::parse(&policy(grants(256))).unwrap().tools.len(), 256);
         assert_eq!(ExecutionPolicy::parse(&policy(grants(257))).unwrap_err().reason, "invalid_policy");
+        let pinned = |digest: String| ExecutionPolicy::parse(&policy(json!([{"name":"x","source":"builtin","schema_digest":digest}])));
+        for valid in [format!("sha256:{}", "0".repeat(64)), format!("sha256:{}", "aF".repeat(32))] {
+            assert!(pinned(valid.clone()).is_ok(), "{valid}");
+        }
+        for invalid in [
+            format!("sha256:{}", "g".repeat(64)), format!("sha256:{}z", "0".repeat(63)),
+            format!("sha256:{}", "0".repeat(63)), format!("sha256:{}", "0".repeat(65)),
+            format!("sha512:{}", "0".repeat(64)), "0".repeat(64),
+        ] {
+            assert_eq!(pinned(invalid.clone()).unwrap_err().reason, "invalid_policy", "{invalid}");
+        }
         let mut bad_actor = policy(json!([]));
         bad_actor["actor"] = json!("");
         assert_eq!(ExecutionPolicy::parse(&bad_actor).unwrap_err().reason, "invalid_policy");
