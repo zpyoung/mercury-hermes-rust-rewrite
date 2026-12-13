@@ -228,11 +228,18 @@ impl Client {
         }
     }
 
+    /// Wait for the turn to finish, approving each tool request on the way as the owner would: a
+    /// note write always asks, whatever the approval mode.
     async fn complete(&mut self) -> Value {
         timeout(Duration::from_secs(90), async {
             loop {
                 match self.events.recv().await {
                     Ok(ClientMessage::Event(event)) if event["type"] == "message.complete" => return event["payload"].clone(),
+                    Ok(ClientMessage::Event(event)) if event["type"] == "approval.request" => {
+                        let generation = event.get("execution_generation").or_else(|| event["payload"].get("execution_generation")).cloned();
+                        self.ok("approval.respond", json!({"session_id":event["session_id"],"prompt_id":event["payload"]["prompt_id"],
+                            "execution_generation":generation,"choice":"once"})).await;
+                    }
                     Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
                     Err(error) => panic!("event stream closed: {error}"),
                 }
@@ -472,7 +479,7 @@ async fn a_reviewed_skill_is_staled_replaced_pinned_restored_and_shared_without_
         .filter_map(|request| request["messages"].as_array().and_then(|messages| messages.last()).cloned())
         .filter(|message| message["role"] == "tool")
         .filter_map(|message| message["content"].as_str().map(str::to_owned))
-        .find(|content| content.contains("managed:deploy"))
+        .find(|content| content.contains("managed:deploy/SKILL.md"))
         .unwrap_or_default();
     assert!(child.contains("Version one.") && !child.contains("Version two"), "{child}");
 

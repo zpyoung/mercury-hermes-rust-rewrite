@@ -27,6 +27,12 @@ fn targets_parse_only_with_the_matching_project_scope() {
         ("user", Some("p")), ("other", None)] {
         assert!(NotesTarget::parse(target, project).is_err(), "{target} {project:?}");
     }
+    for project in [None, Some("../x")] {
+        let error = NotesTarget::parse("project", project).unwrap_err();
+        assert!(format!("{error:#}").contains("valid project_id"), "{error:#}");
+    }
+    assert!(format!("{:#}", NotesTarget::parse("memory", Some("p")).unwrap_err()).contains("only to project notes"));
+    assert!(format!("{:#}", NotesTarget::parse("other", None).unwrap_err()).contains("memory, user or project"));
     assert!(valid_project_id(&"a".repeat(128)) && !valid_project_id(&"a".repeat(129)) && !valid_project_id("a b"));
     for refusal in [NotesRefusal::StaleNote, NotesRefusal::Full, NotesRefusal::InvalidText("x".into())] {
         assert!(!refusal.to_string().is_empty());
@@ -76,9 +82,14 @@ fn corrections_and_forgetting_reach_open_sessions_and_backups() {
 
     let mut second = MemoryStore::with_config(&memories, MemoryConfig::default()).unwrap();
     assert!(second.frozen_context().concat().contains("teal"));
+    std::fs::write(memories.join("USER.md.bak.0"), "Favorite color is teal").unwrap();
+    std::fs::write(memories.join("USER.md.bak.9"), "Something else").unwrap();
     assert_eq!(refusal(notes.correct(&NotesTarget::User, &listed[0].id, 0, "x").unwrap_err()), NotesRefusal::StaleNote);
+    assert!(memories.join("USER.md.bak.0").exists(), "a refused correction removes nothing");
     let (corrected, revision) = notes.correct(&NotesTarget::User, &listed[0].id, listing.revision, "Favorite color is navy").unwrap();
     assert_eq!((corrected.origin, revision), ("host", 2));
+    assert!(!memories.join("USER.md.bak.0").exists(), "a correction removes backups holding the old text");
+    assert!(memories.join("USER.md.bak.9").exists());
     assert_eq!(refusal(notes.correct(&NotesTarget::User, &listed[0].id, revision, "x").unwrap_err()), NotesRefusal::StaleNote);
     assert!(second.frozen_context().concat().contains("teal"), "the snapshot holds until the next turn");
     second.reset_turn();
@@ -159,4 +170,29 @@ fn a_recreated_note_is_not_reached_by_a_stale_change_and_damage_never_reuses_a_r
     let listing = notes.list(&NotesTarget::Memory).unwrap();
     assert_eq!(listing.revision, restarted);
     assert_eq!(listing.entries.iter().map(|entry| entry.origin).collect::<Vec<_>>(), ["unknown", "host"]);
+}
+
+#[test]
+fn a_session_binds_its_notes_to_the_host_project_and_attributes_its_writes() {
+    let profile = tempfile::tempdir().unwrap();
+    let chat = tempfile::tempdir().unwrap();
+    Notes::new(profile.path()).add(&NotesTarget::Project("project-a".into()), "Deploys on Fridays").unwrap();
+    let mut session = crate::Session::open_for_profile(chat.path(), None, profile.path()).unwrap();
+    assert!(session.memory.as_ref().expect("notes are the default provider").frozen_context().is_empty());
+    session.bind_notes("chat-9", Some("project-a"));
+    let store = session.memory.as_mut().unwrap();
+    assert!(store.frozen_context().concat().contains("Deploys on Fridays"));
+    model_write(store, "memory", "Uses Rust");
+    let listed = Notes::new(profile.path()).list(&NotesTarget::Memory).unwrap();
+    assert_eq!((listed.entries[0].origin, listed.entries[0].session_id.as_deref()), ("agent", Some("chat-9")));
+}
+
+#[test]
+fn a_store_over_its_limit_warns_and_one_at_its_limit_does_not() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("MEMORY.md"), "abcde").unwrap();
+    let at = |limit| MemoryStore::with_config(dir.path(), MemoryConfig { memory_char_limit: limit, ..MemoryConfig::default() }).unwrap();
+    assert!(at(5).warnings().is_empty());
+    assert!(at(6).warnings().is_empty());
+    assert_eq!(at(4).warnings(), ["MEMORY.md exceeds its char limit; existing values were preserved"]);
 }

@@ -72,7 +72,7 @@ pub(super) fn load(dir: &Path, file: &str) -> Result<Ledger> {
 /// attribution at a revision taken from the clock, so no revision read before it can match.
 pub(super) fn save(dir: &Path, file: &str, entries: &[String], added: Vec<(String, Source)>) -> Result<u64> {
     let mut ledger = load(dir, file).unwrap_or_else(|_| Ledger {
-        revision: u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or(u64::MAX / 2),
+        revision: chrono::Utc::now().timestamp_millis().unsigned_abs(),
         ..Ledger::default()
     });
     for (text, source) in added {

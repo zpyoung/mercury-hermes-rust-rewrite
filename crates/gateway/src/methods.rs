@@ -1706,6 +1706,29 @@ mod tests {
         let decision = json!({"proposal_id":review.id,"expected_revision":review.revision});
         assert_eq!(call("skill.review.reject", decision).await.unwrap()["status"], "rejected");
 
+        let revision = store.read_snapshot("method-fixture").unwrap().skill.revision;
+        let exported = call("skill.export", json!({"name":"method-fixture","expected_revision":revision})).await.unwrap();
+        assert_eq!((exported["format"].as_str(), exported["provenance"]["source_revision"].as_u64()), (Some("mercury-skill-v1"), Some(revision)));
+        let files = std::collections::BTreeMap::from([("SKILL.md".to_owned(),
+            "---\nname: import-fixture\ndescription: Imported\n---\nImported procedure.\n".to_owned())]);
+        let digest = hermes_engine::managed_skills::files_digest("import-fixture", "Imported", &files);
+        let payload = json!({"format":"mercury-skill-v1","name":"import-fixture","description":"Imported","files":files,
+            "files_digest":digest,"provenance":{"source_revision":1}});
+        let staged = call("skill.import", json!({"payload":payload,"expected_revision":null,"request_id":"import-1"})).await.unwrap();
+        assert_eq!((staged["status"].as_str(), staged["review"]["skills"][0].as_str()), (Some("pending"), Some("import-fixture")));
+        assert!(call("skill.import", json!({"payload":payload,"expected_revision":null})).await.is_err(), "a request ID is required");
+        assert!(call("skill.import", json!({"payload":payload,"request_id":"import-2"})).await.is_err(), "the base revision is explicit");
+        let added = call("memory.notes.add", json!({"target":"user","text":"Prefers teal"})).await.unwrap();
+        let listed = call("memory.notes.list", json!({"target":"user"})).await.unwrap();
+        assert_eq!(listed["entries"][0]["id"], added["entry"]["id"]);
+        let corrected = call("memory.notes.correct", json!({"target":"user","entry_id":added["entry"]["id"],
+            "expected_revision":listed["revision"],"text":"Prefers navy"})).await.unwrap();
+        let export = call("memory.notes.export", json!({"scopes":[{"target":"user"}]})).await.unwrap();
+        assert_eq!(export["scopes"][0]["entries"][0]["text"], "Prefers navy");
+        let forgotten = call("memory.notes.forget", json!({"target":"user","entry_id":corrected["entry"]["id"],
+            "expected_revision":corrected["revision"]})).await.unwrap();
+        assert_eq!(forgotten["forgotten"], true);
+
         let unanswered = [
             "llm.oneshot", "command.resolve", "skill.curator.consolidate",
             "free_tier.challenge_result", "display.start", "display.lease.acquire",
@@ -1715,6 +1738,8 @@ mod tests {
             "profiles.create", "projects.create", "projects.update", "projects.get",
             "skill.curator.configure", "skill.curator.pin", "skill.curator.restore",
             "skill.protect", "skill.review.get", "skill.review.approve", "skill.review.reject", "skill.rollback",
+            "skill.export", "skill.import", "memory.notes.add", "memory.notes.correct", "memory.notes.export",
+            "memory.notes.forget", "memory.notes.list",
         ];
         for method in METHODS.iter().filter(|name| !name.starts_with("session.") && !name.starts_with("rollback.") && !unanswered.contains(name)
             && !exercised_with_arguments.contains(name))
@@ -1730,6 +1755,14 @@ mod tests {
         assert!(shared.dispatch("projects.list", &json!({}), &other).await.is_ok());
         assert!(shared.dispatch("skill.learning.graph", &json!({}), &other).await.is_err());
         assert!(shared.dispatch("skill.curator.status", &json!({}), &other).await.is_err());
+        for (method, params) in [
+            ("memory.notes.list", json!({"target":"user"})), ("memory.notes.add", json!({"target":"user","text":"x"})),
+            ("memory.notes.export", json!({"all":true})), ("skill.export", json!({"name":"method-fixture","expected_revision":revision})),
+            ("skill.import", json!({"payload":payload,"expected_revision":null,"request_id":"import-3"})),
+        ] {
+            let refused = shared.dispatch(method, &params, &other).await.err().unwrap_or_else(|| panic!("{method} was not private"));
+            assert_eq!(refused.code, 4403, "{method}");
+        }
         assert_eq!(METHODS.len(), METHODS.iter().collect::<std::collections::BTreeSet<_>>().len());
         gateway.shutdown().await.unwrap();
     }
