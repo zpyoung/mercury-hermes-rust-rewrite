@@ -35,11 +35,27 @@ A refused RPC fails with code `4001`, `data.reason` `unsupported_capability` and
 ```json
 {"profile":"quirky-managed",
  "unsupported_capabilities":["python_plugins","python_memory","python_cron_scripts","python_host_discovery","plugin_auto_update","plugin_catalog","python_execution"],
- "authorization":{"contract":"execution-policy-v1","required":true,"supported_versions":[],"methods":[]},
+ "authorization":{"contract":"execution-policy-v1","supported_versions":[1],"required":true,
+   "methods":["session.policy.bind","session.policy.get","session.policy.revoke"]},
  "protocol":"hermes-gateway-v1","version":"0.3.0"}
 ```
 
-`authorization.supported_versions` lists only the policy versions every managed entry path enforces. It stays empty until the gateway requires a bound execution policy, and an empty list makes the artifact ineligible for signing and installation. Never add a version the binary does not enforce.
+`authorization` is the same object `runtime.describe` reports at its top level. In a managed binary `required` is always true. `supported_versions` lists only policy versions every launch path enforces; the manifest copies it, and the artifact is eligible for signing only while it is `[1]` and `required` is true.
+
+### Launching it
+
+A managed gateway always runs in required execution-policy mode. That holds whatever its flags, `GatewayConfig` or `HERMES_GATEWAY_EXECUTION_POLICY` say, on every path that starts one: `gateway run`, `gateway host` and the owner a CLI client would spawn. Quirky launches it like this:
+
+```sh
+hermes-gateway gateway run --port 0 --data-dir <profile> --host-key-stdin --parent-lifetime-stdin [--parent-grace-seconds 0-60]
+```
+
+- The first line on standard input is the host key: 32 to 512 visible ASCII characters. Without one the gateway refuses to start. A profile served by `gateway host` without one fails to start too.
+- The control socket's ticket, token, provider, stop and drain verbs need that key as `params.host_key`. Identity, profile resolution and readiness stay open.
+- A session with no active binding runs no turn: `prompt.submit` fails with `4403 policy_required`. Only the host's private client may call `session.policy.bind` and `session.policy.revoke`. Every MCP grant needs a `schema_digest`.
+- With `--parent-lifetime-stdin`, the gateway drains and exits when the launcher's end of standard input closes.
+
+The wire contract and its conformance vectors are in [the gateway README](../crates/gateway/README.md) and [`execution-policy-v1.json`](../crates/gateway/tests/fixtures/execution-policy-v1.json).
 
 ## Build the unsigned artifact
 
@@ -76,7 +92,7 @@ The build uses the toolchain pinned in [`packaging/quirky/rust-toolchain`](../pa
 Each verifier exits non-zero and names every problem it found. A package passes only when all its checks hold.
 
 - `packaging/quirky/verify-archive.sh <archive> <manifest> [fork-sha] [unpack-dir]` checks the archive digest, size and name, refuses members that aren't flat regular files, and compares the detached manifest with the archived one. It then runs `verify-build.sh` on the unpacked files.
-- `packaging/quirky/verify-build.sh <dir> [fork-sha]` checks the exact file set and every digest and size. It also checks that the executable is thin arm64 and links only `/usr/lib` and system frameworks, with no Python library. The binary must hold none of the Python plugin bridge or CPython text, and its `--build-info` and `--licenses` must match the manifest and `RELIQUARY-NOTICE`. The notices must be present, and `SOURCE-OFFER` must name the built commit and the locked Reliquary commit. `eligibleForSigning` is true exactly when a policy version is enforced.
+- `packaging/quirky/verify-build.sh <dir> [fork-sha]` checks the exact file set and every digest and size. It also checks that the executable is thin arm64 and links only `/usr/lib` and system frameworks, with no Python library. The binary must hold none of the Python plugin bridge or CPython text, and its `--build-info` and `--licenses` must match the manifest and `RELIQUARY-NOTICE`. The notices must be present, and `SOURCE-OFFER` must name the built commit and the locked Reliquary commit. It refuses a manifest unless `runtimeAuthorization` is required, enforces exactly version 1 with the bind, get and revoke methods, and `eligibleForSigning` is true.
 - `packaging/quirky/verify-signature.sh <executable> <team-id> <signed-sha256> [<mercury-build.json> <unsigned-sha256>]` accepts a signed executable only when its digest is pinned and codesign verifies it strictly. The signature must chain from a Developer ID Application certificate to Apple's root and carry the expected team, the hardened runtime and a secure timestamp. Gatekeeper must report a notarized Developer ID signature, and the unsigned manifest must name the unsigned digest and be eligible for signing.
 
 ## Sign and notarize
@@ -90,7 +106,7 @@ The [Quirky managed build](../.github/workflows/quirky-managed.yml) workflow run
 - `managed-tests` runs the gate tests with `--features quirky-managed`.
 - `standard-tests` runs the same gates in the standard build, which must refuse nothing, with the pinned CPython and a built `hermes-python-host` as upstream Build provisions them, so the Python cron and memory tests prove the stock routes still work. Only this job has Python.
 - Two `build` replicas build and package from different checkout paths on separate runners.
-- `verify` fails unless the two archives are byte-identical. It runs `verify-archive.sh`, [`check-divergences.sh`](../packaging/quirky/check-divergences.sh) and [`negative-tests.sh`](../packaging/quirky/negative-tests.sh), which damages good packages in 25 ways and fails unless each verifier refuses each one with the expected reason.
+- `verify` fails unless the two archives are byte-identical. It runs `verify-archive.sh`, [`check-divergences.sh`](../packaging/quirky/check-divergences.sh) and [`negative-tests.sh`](../packaging/quirky/negative-tests.sh), which damages good packages in 28 ways and fails unless each verifier refuses each one with the expected reason.
 - `smoke` unpacks the verified archive, with no build tools used, and runs [the packaged smoke](../scripts/quirky-managed-smoke/smoke.mjs). Its clean round runs chat, memory, skill and MCP turns in a sandbox that hides Python, developer tools, Homebrew, `/usr/local`, `/Applications`, `/Users` and the network. Its sentinel round repeats them on a hostile profile with sentinel Python programs planted everywhere the standard build looks, then waits past the plugin update window. Every round runs under a system-wide `fs_usage` exec trace, started through a root-owned copy of [exec-trace.sh](../scripts/quirky-managed-smoke/exec-trace.sh) that signals only the tracer it started and fails the round when the tracer has to be killed; the job first runs that wrapper's tests. A round fails on any sentinel launch, traced Python launch attempt, catalog refresh or Python process. A control round first proves the sandbox refuses a direct `python3` launch and the trace still sees it. Dispatch the workflow with `smoke_artifact_run` set to an earlier run's id to rerun only the smoke against that run's verified artifact; a rerun never becomes a rollback target.
 - `retain` downloads the newest earlier `quirky-managed-qualified` artifact, verifies it and its smoke results with [`check-rollback.sh`](../packaging/quirky/check-rollback.sh), and uploads this run's package as the new rollback target for 90 days.
 

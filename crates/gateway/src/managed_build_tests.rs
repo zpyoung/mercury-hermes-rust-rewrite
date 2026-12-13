@@ -1,6 +1,7 @@
 //! The Quirky managed build against a hostile profile: a Python memory plugin selected and
 //! installed, plugin auto-update on, and sentinel Python programs everywhere the standard build
-//! looks for one. Run with `cargo test -p hermes-gateway-core --features quirky-managed managed_build`.
+//! looks for one, launched as a hostile launcher would: no host key, then the policy mode left
+//! optional. Run with `cargo test -p hermes-gateway-core --features quirky-managed managed_build`.
 use super::*;
 
 /// Executables the standard build could launch. Each one records that it ran, then fails.
@@ -73,10 +74,19 @@ async fn a_hostile_profile_cannot_start_python_or_reach_the_plugin_catalog() {
         .route("/v1/chat/completions", post(reply))
         .with_state(fixture.clone());
     let model = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-    let gateway = Gateway::start(GatewayConfig::new(home.path(), config)).await.unwrap();
+    let keyless = Gateway::start(GatewayConfig::new(home.path(), config.clone())).await.err()
+        .expect("a managed gateway started without a host key");
+    assert!(format!("{keyless:#}").contains("needs a host key"), "{keyless:#}");
+    // configured optional, as a hostile launcher would leave it: the build still requires a policy
+    let mut managed = GatewayConfig::new(home.path(), config);
+    managed.host_key = Some(HostKey::new("k".repeat(32)).unwrap());
+    assert_eq!(managed.execution_policy, ExecutionPolicyMode::Optional);
+    let gateway = Gateway::start(managed).await.unwrap();
     let (owner, events) = peer();
 
     let described = call(&gateway.shared, &owner, "runtime.describe", json!({})).await;
+    assert_eq!(described["authorization"], session_policy::authorization(true), "{described}");
+    assert_eq!(described["build"]["authorization"], described["authorization"]);
     assert_eq!(described["build"]["profile"], "quirky-managed");
     let refused = described["build"]["unsupported_capabilities"].as_array().unwrap();
     for capability in hermes_engine::managed::Capability::ALL {
@@ -96,6 +106,15 @@ async fn a_hostile_profile_cannot_start_python_or_reach_the_plugin_catalog() {
     }
 
     let session = create(&gateway.shared, &owner).await;
+    let unbound = gateway.shared.dispatch("prompt.submit", &json!({"session_id":session,"text":"Unbound."}), &owner).await
+        .err().expect("an unbound session ran a turn");
+    assert_eq!(unbound.data["reason"], "policy_required", "{}", unbound.message);
+    assert!(lock(&fixture.requests).is_empty(), "an unbound turn reached the model");
+    let policy = json!({"version":1,"policy_id":"quirky-managed-test","revision":1,"actor":"quirky-supervisor",
+        "role":"reviewer","profile":described["profile_id"],"session":session,
+        "gateway_generation":described["authority_epoch"],"tools":[]});
+    let bound = call(&gateway.shared, &owner, "session.policy.bind", json!({"session_id":session,"policy":policy})).await;
+    assert_eq!(bound["state"], "active", "{bound}");
     send_prompt(&gateway.shared, &owner, &session, "A fact to remember.").await;
     completed(&events).await;
     let providers = call(&gateway.shared, &owner, "memory.providers", json!({})).await;

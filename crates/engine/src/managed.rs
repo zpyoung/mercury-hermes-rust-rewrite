@@ -17,17 +17,6 @@ pub const MANAGED: bool = cfg!(feature = "quirky-managed");
 /// Build profile name reported by `runtime.describe` and the release manifest.
 pub const PROFILE: &str = if MANAGED { "quirky-managed" } else { "standard" };
 
-/// The host-issued execution policy contract a managed gateway must be bound to.
-pub const AUTHORIZATION_CONTRACT: &str = "execution-policy-v1";
-
-/// Versions of [`AUTHORIZATION_CONTRACT`] this binary enforces on every managed entry path.
-/// Empty until the gateway requires a bound policy, which keeps the artifact ineligible for
-/// signing and installation.
-pub const AUTHORIZATION_VERSIONS: &[u32] = &[];
-
-/// The RPC methods that bind, read and revoke that policy. Empty while no version is enforced.
-pub const AUTHORIZATION_METHODS: &[&str] = &[];
-
 /// A route the managed build refuses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Capability {

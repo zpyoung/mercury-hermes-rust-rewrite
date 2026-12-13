@@ -228,6 +228,66 @@ A private native owner calls `room.handoff` with `session_id`, `expected_route_g
 
 Issue a hosted lease ticket with `OwnerConnection::mint_hosted_room`. Use `peer.submit` and `peer.result` with that ticket and generation. Lease expiry stops new work and fences result publication. Handoff waits for already-dispatched work to settle. Terminal jobs stay with the turn that launched them. The profile cancels unstarted requests and records expired claims and unconfirmed external tool outcomes as unknown for private operator settlement. `session.handoff` with `peer: null` returns a settled room to native ownership. A hosted room requires that handoff before a native client can compress or rewind its transcript.
 
+## Host-issued execution policy
+
+A host that owns the profile can bind a policy to one native session that lists the exact tools the session may discover and run. While it's bound, unlisted tools are neither offered to the model nor executed, and every call is checked again against the live binding, so revocation reaches queued, delegated and background work. Without a binding, and without required mode, a session keeps the profile's tools as before. The extension is `execution-policy-v1`. `runtime.describe` lists it in `capabilities` and describes it as `"authorization":{"contract":"execution-policy-v1","supported_versions":[1],"required":<bool>,"methods":[...]}`.
+
+### Required mode
+
+Start `hermes-gateway --require-execution-policy --host-key-stdin`, `gateway host --require-execution-policy --host-key-stdin`, or set `HERMES_GATEWAY_EXECUTION_POLICY=required` with a host key. Embedded gateways call `GatewayConfig::require_execution_policy(host_key)`. A `quirky-managed` build is always in required mode, on every launch path and whatever it was configured with ([managed build](../../docs/quirky-managed-build.md#launching-it)). The environment can raise the mode but never lower it, any value other than `required` or `optional` stops startup, and required mode won't start without a host key.
+
+The host key is the first line of standard input: 32 to 512 visible ASCII characters, never written to disk or the environment. A process the model starts runs as the same OS user and can reach `<profile>/gateway.sock`, so in required mode the control socket hands out nothing that grants authority (`session-ticket`, scoped, peer and hosted-room tickets, `rust.local-token`, `rust.configure-provider`) and won't stop or drain the owner (`rust.stop`, `rust.drain`) unless the request carries `host_key`. Without it the reply is the error `host_key_required` and nothing changes: the owner keeps running and admitting work. `identify`, `resolve-profile` and the read-only `rust.readiness` snapshot stay open, because bind-failure diagnostics use them to name the profile holding an address. `gateway drain` and `gateway status` take `--host-key-stdin`. A same-user process can still end the owner with a signal; that is outside what a socket can prevent.
+
+A launcher can tie the owner's life to its own with `gateway run --require-execution-policy --host-key-stdin --parent-lifetime-stdin [--parent-grace-seconds 0-60]`. The launcher writes the key line and keeps standard input open. Further bytes are ignored. When the launcher exits, crashes or closes the pipe, the owner reads end of file and starts the same drain as `rust.drain`: intake is fenced at once (`owner_draining`), admitted work gets up to the grace (default 15 seconds) to settle, then the owner exits 0 and releases the profile. A launcher that dies before sending the key leaves no owner: startup fails before anything listens. A submission retried after restart reconciles to its receipt, and a submission that the fence refused was never admitted. Without `--parent-lifetime-stdin` the owner ignores standard input after the key line, as before. `OwnerConnection::with_host_key` presents the key from Rust.
+
+Required mode also turns off ambient access. The configured or saved gateway token is never honored: the bearer token is regenerated at start, held only in memory and handed out only through `rust.local-token` to the key holder. Remote serving (`--allow-remote`) is refused. Any connection that is neither the host nor holding a scoped, peer or hosted-room grant the host issued can call only `ping`, `gateway.ping`, `gateway.capabilities`, `client.capabilities`, `rpc.discover` and `runtime.describe`, even if it got the live token. It can't reattach, replay, read, submit, answer an approval, change settings or reach another session. Outside required mode, token access is unchanged. No turn starts without an active binding for its session, whatever admitted it: `prompt.submit`, a queued prompt, HTTP runs, a schedule, a webhook, a channel or peer turn, a recovered turn, or a delegated child. `prompt.submit` is refused before admission with error `4403` and reason `policy_required`, `policy_invalidated`, `policy_revoked` or `policy_unavailable`. Other turns end with an error before any provider request. `session.info` lists no tools for an unbound session. A client that doesn't know the extension still gets those explicit refusals and never gets tools. A retried `submission_id` that already has a receipt is not new work: it still returns the original receipt, and `session.resume`, `session.events.since`, `prompt.receipt` and `prompt.resolve_unknown` keep working, so a client can reattach and reconcile without admitting anything.
+
+### Methods
+
+| Method | Caller | Behavior |
+| --- | --- | --- |
+| `session.policy.bind` | Private profile client only (control socket, never a token ticket, scoped grant, member or peer) | `{session_id, policy}`. Validates the policy, resolves its inventory and returns the report. Binding again revalidates or replaces; the replaced binding stops admitting work. |
+| `session.policy.get` | Any client with `Read` on the session, including a scoped grant | Returns the report, or `{"state":"unbound","mode",...}`. Reading it rechecks the profile's tool configuration. |
+| `session.policy.revoke` | Private profile client only | `{session_id, revision?}`. Revocation is final for that revision; issue a higher revision to bind again. |
+
+Every state change is sent to the session's viewers as a `session.policy` event carrying the report. `session.info` adds an `execution_policy` summary (`state`, `reason`, `policy_id`, `revision`, `policy_digest`, `inventory_digest`) while a binding exists, and `tools.rust` lists only the active binding's tools.
+
+### Policy document
+
+```json
+{"version":1,"policy_id":"quirky-reviewer","revision":1,"actor":"quirky-supervisor","role":"reviewer",
+ "profile":"<runtime.describe profile_id>","session":"<session_id>","gateway_generation":<runtime.describe authority_epoch>,
+ "tools":[{"name":"read_file","source":"builtin"},
+          {"name":"mcp__propose","source":"mcp:profile","schema_digest":"sha256:<64 hex>","required":true}]}
+```
+
+Unknown fields are refused (`invalid_policy`), and so is any other `version` (`unsupported_policy_version`). `profile`, `session` and `gateway_generation` must match the gateway (`unsupported_profile`, `policy_session_mismatch`, `stale_generation`). A revision lower than the bound one is `stale_policy_revision`; the same revision with a different document is `policy_revision_conflict`. An empty `tools` list is an intentional empty inventory. A grant's `source` is one of `builtin`, `delegation`, `memory`, `clarification`, `channel`, `warlock`, `mcp:profile` or `mcp:plugin:<prefix>`, and a definition from any other source never satisfies it. `schema_digest` pins the definition; `required` defaults to true. In required mode every `mcp:*` grant must carry a `schema_digest` (`schema_digest_required`), so the host fixes an MCP tool's identity and schema before it can run.
+
+The gateway contacts an MCP server only when a grant names its source, so a bound session does no ambient MCP discovery. A bound turn also skips plugin prompt contributions and Python memory, and doesn't batch MCP calls. There's no model-facing tool for scheduling, external delivery or profile settings, so a policy can't grant those effects. `skill_manage` and `memory` write only to the profile's own review and memory stores, and granting them confers no other execution.
+
+### Report
+
+```json
+{"extension":"execution-policy-v1","state":"active","reason":null,"policy_id":"...","revision":1,
+ "actor":"...","role":"...","profile":"...","session":"...","gateway_generation":7,
+ "policy_digest":"sha256:...","inventory_digest":"sha256:...","empty":false,
+ "tools":[{"name":"read_file","source":"builtin","schema_digest":"sha256:..."}],
+ "withheld":[{"name":"terminal","source":"builtin","reason":"not_granted"}],
+ "missing":[{"name":"mcp__propose","source":"mcp:profile","required":true}],
+ "discovery_errors":[{"source":"mcp:profile","error":"..."}]}
+```
+
+`policy_digest` is `sha256:<hex>` over the canonical policy: UTF-8 JSON with keys sorted, no insignificant whitespace, strings escaped as `JSON.stringify` escapes them, `required` always present and an absent `schema_digest` omitted. A `schema_digest` is the same hash of the definition offered to the model, `{"type":"function","function":{"name","description","parameters"}}`. An MCP tool is offered as `<prefix>__<name>` with its `description` (`External MCP tool` when absent) and its `inputSchema` as `parameters`; the profile endpoint's prefix is `mcp`. `inventory_digest` hashes `tools`. [Conformance fixtures](tests/fixtures/execution-policy-v1.json) give inputs, canonical strings and digests for other implementations to check against. `withheld` reasons are `not_granted`, `wrong_source`, `schema_mismatch` and `duplicate`. The states are:
+
+| `state` | `reason` | Admits work |
+| --- | --- | --- |
+| `active` | none | Yes |
+| `unavailable` | `required_tool_unavailable`: a required grant is missing, as when its server is unreachable | No |
+| `invalidated` | `host_disconnected`, `configuration_changed`, `tool_refresh` or `superseded` | No, until the host binds again |
+| `revoked` | `revoked` | No, ever, for that revision |
+
+Binding the same revision again with an identical document revalidates an invalidated binding; a different document at the same revision is refused, and a revoked revision can't be reused. Bindings live only in the gateway process. A restart starts a new `authority_epoch`, so a resumed session is unbound and the host must bind it again. The binding is invalidated when the control-socket connection that bound it closes, after `config.set`, `reload.mcp` or `skills.reload`, when the profile's tool settings, `mcp-endpoint.json` or `plugins/installed.json` change by any route, and when a granted tool's definition changes. A delegated child holds its parent's binding and its own role limits, so it gets the intersection of both. Revoking stops new calls; an OS process a granted `terminal` call already started keeps running until it exits or is stopped. Inventory resolution assumes an attended native turn without Reliquary enrollment, so grant Reliquary-only memory tools with `"required": false`.
+
 ## Supported operations
 
 | Methods | Behavior |
@@ -587,6 +647,8 @@ cargo test -p hermes-gateway-core --lib messaging::
 cargo test -p hermes-discord-plugin
 cargo test -p hermes-gateway
 cargo test -p hermes-gateway --test websocket stock_reliquary_enrolls_renames_and_recalls_only_on_request
+cargo test -p hermes-gateway --test session_policy
+cargo test -p hermes-engine --lib execution_policy
 cargo test -p hermes-reliquary-plugin --features native
 cargo clippy -p hermes-gateway --all-targets -- -D warnings
 ```

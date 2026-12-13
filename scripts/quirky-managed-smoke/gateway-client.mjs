@@ -7,9 +7,10 @@ import { join } from 'node:path'
 
 /**
  * Asks the profile owner's private control socket at `<dataDir>/gateway.sock` for an interactive
- * ticket, after checking that the owner answering is the one for `dataDir`.
+ * ticket, after checking that the owner answering is the one for `dataDir`. A managed owner
+ * issues one only to a caller presenting its host key.
  */
-export async function mintPrivateTicket(dataDir) {
+export async function mintPrivateTicket(dataDir, { hostKey } = {}) {
   const socketPath = join(dataDir, 'gateway.sock')
   if (!existsSync(socketPath)) {
     throw new Error(`no control socket at ${socketPath}`)
@@ -22,7 +23,8 @@ export async function mintPrivateTicket(dataDir) {
   const ticket = await controlCall(socketPath, 'session-ticket', {
     profile_id: home,
     instance_id: identify.instance_id,
-    purpose: 'interactive'
+    purpose: 'interactive',
+    ...(hostKey ? { host_key: hostKey } : {})
   })
   return { ticket: ticket.ticket, identify }
 }
@@ -202,7 +204,7 @@ export class GatewayClient {
 }
 
 /** Opens a native socket with the private control-socket ticket of `dataDir`'s owner. */
-export async function openPrivate(startup, dataDir) {
-  const { ticket } = await mintPrivateTicket(dataDir)
+export async function openPrivate(startup, dataDir, options) {
+  const { ticket } = await mintPrivateTicket(dataDir, options)
   return GatewayClient.open(startup.websocket_url, ticket)
 }

@@ -21,6 +21,9 @@ pub(crate) struct Parent {
     pub settings: crate::settings::ProfileSettings,
     pub grant: Option<ChildGrant>,
     pub unattended: bool,
+    /// The parent's host-issued binding. Children share it, so their grants are
+    /// the intersection of the child role and the parent policy.
+    pub policy: Option<crate::execution_policy::PolicyBinding>,
 }
 
 pub(super) struct Child {
@@ -326,6 +329,7 @@ mod tests {
             settings,
             grant: None,
             unattended: false,
+            policy: None,
         }
     }
 

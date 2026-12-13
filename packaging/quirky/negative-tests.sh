@@ -80,12 +80,18 @@ dir=$(fresh python-marker)
 printf "Serve one Python Hermes plugin's tools over MCP stdio" >> "$dir/hermes-gateway"
 rehash "$dir" hermes-gateway
 expect embedded-python-host "embeds Python host code" "$here/verify-build.sh" "$dir"
-dir=$(fresh claims-policy)
-jq -S '.runtimeAuthorization.supportedVersions = [1] | .eligibleForSigning = true' "$dir/mercury-build.json" > "$dir/m.json" && mv "$dir/m.json" "$dir/mercury-build.json"
-expect unenforced-policy-claim "--build-info disagrees with the manifest" "$here/verify-build.sh" "$dir"
-dir=$(fresh eligibility)
-jq -S '.eligibleForSigning = true' "$dir/mercury-build.json" > "$dir/m.json" && mv "$dir/m.json" "$dir/mercury-build.json"
-expect eligibility-without-policy "missing a required field or has a wrong value" "$here/verify-build.sh" "$dir"
+dir=$(fresh policy-downgrade)
+jq -S '.runtimeAuthorization.supportedVersions = [] | .eligibleForSigning = false' "$dir/mercury-build.json" > "$dir/m.json" && mv "$dir/m.json" "$dir/mercury-build.json"
+expect policy-downgrade "missing a required field or has a wrong value" "$here/verify-build.sh" "$dir"
+dir=$(fresh policy-optional)
+jq -S '.runtimeAuthorization.required = false' "$dir/mercury-build.json" > "$dir/m.json" && mv "$dir/m.json" "$dir/mercury-build.json"
+expect policy-optional "missing a required field or has a wrong value" "$here/verify-build.sh" "$dir"
+dir=$(fresh ineligible)
+jq -S '.eligibleForSigning = false' "$dir/mercury-build.json" > "$dir/m.json" && mv "$dir/m.json" "$dir/mercury-build.json"
+expect ineligible-manifest "missing a required field or has a wrong value" "$here/verify-build.sh" "$dir"
+dir=$(fresh method-drift)
+jq -S '.runtimeAuthorization.methods += ["session.policy.widen"]' "$dir/mercury-build.json" > "$dir/m.json" && mv "$dir/m.json" "$dir/mercury-build.json"
+expect policy-method-drift "--build-info disagrees with the manifest" "$here/verify-build.sh" "$dir"
 dir=$(fresh capability-drift)
 jq -S '.unsupportedCapabilities -= ["python_plugins"]' "$dir/mercury-build.json" > "$dir/m.json" && mv "$dir/m.json" "$dir/mercury-build.json"
 expect capability-drift "--build-info disagrees with the manifest" "$here/verify-build.sh" "$dir"
@@ -124,6 +130,8 @@ printf 'x' | dd of="$scratch/tampered" bs=1 seek=65536 conv=notrunc 2>/dev/null
 expect tampered-after-signing "codesign does not verify" "$here/verify-signature.sh" "$scratch/tampered" "$team" "$(shasum -a 256 "$scratch/tampered" | awk '{print $1}')"
 expect unpinned-digest "differs from the pinned signed digest" "$here/verify-signature.sh" "$scratch/adhoc" "$team" "$(printf '2%.0s' {1..64})"
 expect malformed-team "team ID must be" "$here/verify-signature.sh" "$scratch/adhoc" "not-a-team" "$adhoc_sha"
-expect ineligible-unsigned-input "not eligible for signing" "$here/verify-signature.sh" "$scratch/adhoc" "$team" "$adhoc_sha" "$dir/mercury-build.json" "$unsigned_sha"
+jq -S '.eligibleForSigning = false' "$dir/mercury-build.json" > "$scratch/ineligible.json"
+expect ineligible-unsigned-input "not eligible for signing" "$here/verify-signature.sh" "$scratch/adhoc" "$team" "$adhoc_sha" "$scratch/ineligible.json" "$unsigned_sha"
+expect eligible-input-still-needs-developer-id "the signature is ad hoc" "$here/verify-signature.sh" "$scratch/adhoc" "$team" "$adhoc_sha" "$dir/mercury-build.json" "$unsigned_sha"
 
 exit "$failed"

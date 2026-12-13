@@ -283,6 +283,20 @@ export function parseMarker(text) {
  * Loopback Streamable-HTTP MCP server standing in for Quirky's pipeline tool surface. It records
  * every tools/call so duplicate side effects are counted at the effect, not inferred from events.
  */
+/** The one tool the fake Quirky MCP server lists. */
+export const PIPELINE_TOOL = Object.freeze({
+  name: 'quirky_pipeline_propose',
+  description: 'Propose a Quirky pipeline change for owner review. Never applies it.',
+  inputSchema: {
+    type: 'object',
+    properties: {
+      name: { type: 'string' },
+      steps: { type: 'array', items: { type: 'string' } }
+    },
+    required: ['name', 'steps']
+  }
+})
+
 export class FakeQuirkyMcp {
   constructor(label) {
     this.label = label
@@ -340,20 +354,7 @@ export class FakeQuirkyMcp {
           })
         case 'tools/list':
           return reply({
-            tools: [
-              {
-                name: 'quirky_pipeline_propose',
-                description: 'Propose a Quirky pipeline change for owner review. Never applies it.',
-                inputSchema: {
-                  type: 'object',
-                  properties: {
-                    name: { type: 'string' },
-                    steps: { type: 'array', items: { type: 'string' } }
-                  },
-                  required: ['name', 'steps']
-                }
-              }
-            ]
+            tools: [PIPELINE_TOOL]
           })
         case 'tools/call': {
           const n = this.calls.length + 1

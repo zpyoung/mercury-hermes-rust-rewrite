@@ -45,8 +45,10 @@ jq -e '
   and (.wireContract.name == "hermes-gateway-v1") and (.minimumQuirkyBuild | type == "string")
   and (.profileSchema.min | type == "number") and (.profileSchema.max >= .profileSchema.min)
   and .runtimeAuthorization.contract == "execution-policy-v1" and .runtimeAuthorization.required == true
-  and (.runtimeAuthorization.supportedVersions | type == "array") and (.runtimeAuthorization.methods | type == "array")
-  and .eligibleForSigning == (.runtimeAuthorization.supportedVersions | length > 0)
+  and .runtimeAuthorization.supportedVersions == [1]
+  and (.runtimeAuthorization.methods | type == "array")
+  and (["session.policy.bind", "session.policy.get", "session.policy.revoke"] - .runtimeAuthorization.methods | length == 0)
+  and .eligibleForSigning == true
   and (.unsupportedCapabilities | type == "array" and length > 0)
   and .binary.name == "hermes-gateway" and (.files | type == "array")
 ' "$manifest" >/dev/null || problem "mercury-build.json is missing a required field or has a wrong value"
