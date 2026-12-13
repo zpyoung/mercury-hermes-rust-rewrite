@@ -5247,7 +5247,9 @@ mod build_info_tests {
         assert_eq!(info["version"], env!("CARGO_PKG_VERSION"));
         assert_eq!(info["authorization"], session_policy::authorization(managed), "the same contract runtime.describe reports");
         assert_eq!(info["authorization"]["required"], managed, "only a managed build always requires a policy");
-        assert_eq!(info["unsupported_capabilities"].as_array().unwrap().len(), if managed { 7 } else { 0 });
+        let refused = json!(["python_plugins", "python_memory", "python_cron_scripts", "python_host_discovery", "plugin_auto_update",
+            "plugin_catalog", "python_execution", "reliquary_memory", "unmetered_skill_drafting"]);
+        assert_eq!(info["unsupported_capabilities"], if managed { refused } else { json!([]) }, "the list docs/quirky-managed-build.md publishes");
     }
 
     #[test]
