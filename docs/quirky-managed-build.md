@@ -8,7 +8,7 @@ Build, verify and hand over the headless gateway that Quirky installs on a user'
 
 ## Overview
 
-The managed build is `hermes-gateway` compiled with the `quirky-managed` Cargo feature on top of the default features, so native Reliquary memory stays in. Without the feature nothing changes: every gate below compiles to a no-op, and `runtime.describe` carries no `build` member.
+The managed build is `hermes-gateway` compiled with the `quirky-managed` Cargo feature on top of the default features, so the Reliquary crates stay linked even though the build refuses to mount them. Without the feature nothing changes: every gate below compiles to a no-op, and `runtime.describe` carries no `build` member.
 
 A managed binary refuses these routes whatever the profile's settings, installed plugins or environment say:
 
@@ -21,8 +21,10 @@ A managed binary refuses these routes whatever the profile's settings, installed
 | `plugin_auto_update` | The startup and daily plugin catalog refresh. The loop never starts, and `config.set plugin_auto_update true` is refused |
 | `plugin_catalog` | Fetching the remote plugin catalog on request |
 | `python_execution` | A plugin, MCP or scheduled-job process that is a Python interpreter, `pip`, `uv` or the Python host, named directly, through `env`, or by a script's `#!` line |
+| `reliquary_memory` | Mounting or enrolling Reliquary memory; `memory.provider.set` and `config.set` refuse `reliquary`, and `memory.providers` lists it `unsupported`. Its background processing calls models outside a granted turn, and removal from its derived indexes isn't qualified |
+| `unmetered_skill_drafting` | `/learn`, `/refine` and `skill.curator.consolidate`, which call the model outside a granted turn. Learning goes through a turn granted `skill_manage`, which only stages a review, or a host-drafted `skill.import` |
 
-Native skills, MCP over HTTP and installed stdio plugins, delegation, notes and Reliquary memory, and Anthropic Messages behave as in the standard build. Discord, Telegram, Slack and Teams messaging stay in. WhatsApp is left out, because its linked adapter runs a Node bridge the headless artifact doesn't ship. A command the model runs through the terminal tool isn't covered here. Execution policy for tools is the job of the host-issued policy contract below.
+Native skills, MCP over HTTP and installed stdio plugins, delegation, notes memory, and Anthropic Messages behave as in the standard build. Reliquary stays linked, for its license notices and source offer, but is never mounted. Discord, Telegram, Slack and Teams messaging stay in. WhatsApp is left out, because its linked adapter runs a Node bridge the headless artifact doesn't ship. A command the model runs through the terminal tool isn't covered here. Execution policy for tools is the job of the host-issued policy contract below.
 
 ### Errors a client sees
 
@@ -34,7 +36,7 @@ A refused RPC fails with code `4001`, `data.reason` `unsupported_capability` and
 
 ```json
 {"profile":"quirky-managed",
- "unsupported_capabilities":["python_plugins","python_memory","python_cron_scripts","python_host_discovery","plugin_auto_update","plugin_catalog","python_execution"],
+ "unsupported_capabilities":["python_plugins","python_memory","python_cron_scripts","python_host_discovery","plugin_auto_update","plugin_catalog","python_execution","reliquary_memory","unmetered_skill_drafting"],
  "authorization":{"contract":"execution-policy-v1","supported_versions":[1],"required":true,
    "methods":["session.policy.bind","session.policy.get","session.policy.revoke"]},
  "protocol":"hermes-gateway-v1","version":"0.3.0"}

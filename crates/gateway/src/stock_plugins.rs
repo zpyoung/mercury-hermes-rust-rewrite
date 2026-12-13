@@ -29,10 +29,27 @@ pub fn has_memory_plugin() -> bool {
 }
 
 pub(super) fn memory_plugin() -> Option<&'static dyn MemoryPlugin> {
+    memory_plugin_for(hermes_engine::managed::MANAGED)
+}
+
+/// The linked memory plugin, which a managed build never mounts (`reliquary_memory`).
+fn memory_plugin_for(managed: bool) -> Option<&'static dyn MemoryPlugin> {
+    if managed {
+        return None;
+    }
     #[cfg(feature = "reliquary")]
     return Some(&hermes_reliquary_plugin::Reliquary);
     #[cfg(not(feature = "reliquary"))]
     None
+}
+
+#[cfg(test)]
+mod managed_tests {
+    #[test]
+    fn a_managed_build_mounts_no_memory_plugin() {
+        assert!(super::memory_plugin_for(true).is_none());
+        assert_eq!(super::memory_plugin_for(false).is_some(), cfg!(feature = "reliquary"));
+    }
 }
 
 pub fn delete_profile(library: &Library, name: &str) -> Result<()> {

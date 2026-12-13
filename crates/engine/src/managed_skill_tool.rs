@@ -123,7 +123,16 @@ pub(super) fn merge(profile: &Path, name: &str, args: &Value, mut value: Value) 
     let rows = value["skills"]
         .as_array_mut()
         .context("Invalid skills list")?;
-    for skill in Store::new(profile).list(false)? {
+    let pins = crate::managed_skills::current_pins();
+    for mut skill in Store::new(profile).list(true)? {
+        match pins.as_deref() {
+            Some(pins) => match pins.revision(&skill.name) {
+                Some(revision) => skill.revision = revision,
+                None => continue,
+            },
+            None if skill.archived => continue,
+            None => {}
+        }
         rows.push(json!({
             "id": format!("managed:{}", skill.name),
             "name": skill.name,
@@ -150,7 +159,16 @@ pub(super) fn read(profile: &Path, args: &Value) -> Result<Value> {
     let limit = args["limit"].as_u64().unwrap_or(160) as usize;
     validate_page(offset, limit)?;
     let file_path = args["file_path"].as_str();
-    let file = Store::new(profile).read(name, file_path, false)?;
+    let store = Store::new(profile);
+    let file = match crate::managed_skills::current_pins() {
+        Some(pins) => {
+            let revision = pins.revision(name).with_context(|| {
+                format!("{}: {name} was not an active skill when this turn started", crate::managed_skills::SKILL_CHANGED)
+            })?;
+            store.read_pinned(name, file_path, revision)?
+        }
+        None => store.read(name, file_path, false)?,
+    };
     Ok(file_value(
         file.skill,
         file.path,
@@ -164,8 +182,11 @@ pub(super) fn read(profile: &Path, args: &Value) -> Result<Value> {
 /// workspace nor the installed catalog has a skill of that name.
 pub(super) fn read_by_name(profile: &Path, args: &Value) -> Option<Result<Value>> {
     let name = args["name"].as_str().filter(|name| !name.contains(':'))?;
-    let active = Store::new(profile).list(false).ok()?;
-    active.iter().any(|skill| skill.name == name).then(|| {
+    let known = match crate::managed_skills::current_pins() {
+        Some(pins) => pins.contains(name),
+        None => Store::new(profile).list(false).ok()?.iter().any(|skill| skill.name == name),
+    };
+    known.then(|| {
         let mut args = args.clone();
         args["name"] = json!(format!("managed:{name}"));
         read(profile, &args)
@@ -300,5 +321,55 @@ mod tests {
         let db = crate::db::open(profile.path()).unwrap();
         db.execute_batch("CREATE TRIGGER refuse_usage BEFORE INSERT ON skill_usage BEGIN SELECT RAISE(ABORT, 'unavailable'); END;").unwrap();
         assert!(invoke(profile.path(), &json!({"action":"read","name":"procedure"}), None).is_err());
+    }
+
+    #[tokio::test]
+    async fn a_turn_reads_and_lists_the_revisions_it_started_with() {
+        let profile = tempfile::tempdir().unwrap();
+        let store = Store::new(profile.path());
+        approved_skill(&store);
+        let pins = std::sync::Arc::new(crate::managed_skills::TurnPins::capture(&store));
+        let edit = store.propose(vec![Operation {
+            name: "procedure".into(), action: SkillAction::Edit, expected_revision: Some(1),
+            files: vec![FileEdit::Put { path: "SKILL.md".into(),
+                content: "---\nname: procedure\ndescription: A reusable procedure\n---\nNew steps.\n".into() }],
+        }]).unwrap();
+        store.resolve(&edit.id, &edit.revision, true).unwrap();
+        let created = store.propose(vec![Operation {
+            name: "later".into(), action: SkillAction::Create, expected_revision: None,
+            files: vec![FileEdit::Put { path: "SKILL.md".into(),
+                content: "---\nname: later\ndescription: Added later\n---\nLater.\n".into() }],
+        }]).unwrap();
+        store.resolve(&created.id, &created.revision, true).unwrap();
+        let path = profile.path().to_owned();
+        let (pinned, unknown, by_name, listed) = crate::managed_skills::scope_pins(Some(pins), async move {
+            (
+                read(&path, &json!({"name":"managed:procedure"})).unwrap(),
+                read(&path, &json!({"name":"managed:later"})).unwrap_err(),
+                read_by_name(&path, &json!({"name":"later"})),
+                merge(&path, "skills_list", &json!({}), json!({"skills":[]})).unwrap(),
+            )
+        }).await;
+        assert_eq!(pinned["revision"], 1);
+        assert!(pinned["content"].as_str().unwrap().contains("Follow these steps."));
+        assert!(format!("{unknown:#}").starts_with(crate::managed_skills::SKILL_CHANGED));
+        assert!(by_name.is_none());
+        assert_eq!(listed["skills"], json!([{"id":"managed:procedure","name":"procedure","category":"managed",
+            "description":"A reusable procedure","revision":1,"files":["SKILL.md","references/details.md"]}]));
+
+        let current = read(profile.path(), &json!({"name":"managed:procedure"})).unwrap();
+        assert_eq!(current["revision"], 2);
+        assert!(read_by_name(profile.path(), &json!({"name":"later"})).unwrap().is_ok());
+        let names: Vec<_> = merge(profile.path(), "skills_list", &json!({}), json!({"skills":[]})).unwrap()["skills"]
+            .as_array().unwrap().iter().map(|row| row["name"].clone()).collect();
+        assert_eq!(names, vec![json!("later"), json!("procedure")]);
+
+        let archive = store.propose(vec![Operation {
+            name: "later".into(), action: SkillAction::Archive, expected_revision: Some(1), files: Vec::new(),
+        }]).unwrap();
+        store.resolve(&archive.id, &archive.revision, true).unwrap();
+        let names: Vec<_> = merge(profile.path(), "skills_list", &json!({}), json!({"skills":[]})).unwrap()["skills"]
+            .as_array().unwrap().iter().map(|row| row["name"].clone()).collect();
+        assert_eq!(names, vec![json!("procedure")], "an archived skill leaves ordinary discovery");
     }
 }

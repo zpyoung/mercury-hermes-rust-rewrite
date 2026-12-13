@@ -24,6 +24,8 @@ pub(crate) struct Parent {
     /// The parent's host-issued binding. Children share it, so their grants are
     /// the intersection of the child role and the parent policy.
     pub policy: Option<crate::execution_policy::PolicyBinding>,
+    /// The parent turn's managed skill revisions, which its children read too.
+    pub skill_pins: Option<std::sync::Arc<crate::managed_skills::TurnPins>>,
     /// The parent admission's grant, under the call that asked for this delegation.
     pub spend_grant: Option<crate::spend_grant::TurnGrant>,
 }
@@ -336,6 +338,7 @@ mod tests {
             grant: None,
             unattended: false,
             policy: None,
+            skill_pins: None,
             spend_grant: None,
         }
     }

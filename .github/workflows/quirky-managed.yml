@@ -41,7 +41,8 @@ jobs:
         run: |
           tc=$(cat packaging/quirky/rust-toolchain)
           cargo "+$tc" test --locked -p hermes-gateway-core --features quirky-managed --lib --no-fail-fast -- \
-            managed_build plugin_updates build_info_tests methods::tests::only_a_managed_build session_policy::tests
+            managed_build plugin_updates build_info_tests methods::tests::only_a_managed_build session_policy::tests \
+            stock_plugins python_memory::only_a_managed_build
       - name: Hard spending budgets, managed gateway process
         run: cargo "+$(cat packaging/quirky/rust-toolchain)" test --locked -p hermes-gateway --features quirky-managed --test spend_grant --no-fail-fast
 
@@ -70,7 +71,8 @@ jobs:
           cargo "+$tc" test --locked -p hermes-engine --lib --no-fail-fast -- managed:: cron::script::tests \
             plugins::python_fixtures plugins::bridge_source_tests plugins::python_discovery_tests
           cargo "+$tc" test --locked -p hermes-gateway-core --lib --no-fail-fast -- \
-            plugin_updates build_info_tests methods::tests::only_a_managed_build python_memory::tests session_policy::tests
+            plugin_updates build_info_tests methods::tests::only_a_managed_build python_memory::tests session_policy::tests \
+            stock_plugins python_memory::only_a_managed_build
 
   build:
     name: Build replica ${{ matrix.replica }}

@@ -17,6 +17,8 @@ pub enum ProposalOrigin {
     UserTaught,
     Refined,
     Consolidation,
+    /// Staged from a skill another profile exported.
+    Imported,
 }
 
 impl ProposalOrigin {
@@ -26,6 +28,7 @@ impl ProposalOrigin {
             Self::UserTaught => "user_taught",
             Self::Refined => "refined",
             Self::Consolidation => "consolidation",
+            Self::Imported => "imported",
         }
     }
 }
@@ -59,6 +62,20 @@ pub(super) fn record_proposal(
         params![id, origin, session_id],
     )?;
     Ok(())
+}
+
+/// The recorded origin and session of a pending review, without settling it. A review staged
+/// before sources were recorded reads as `unknown`.
+pub(super) fn pending_source(db: Option<&Connection>, id: &str) -> Result<(String, Option<String>)> {
+    let Some(db) = db else { return Ok((UNKNOWN.into(), None)) };
+    let source = db
+        .query_row(
+            "SELECT origin, session_id FROM skill_proposal_sources WHERE review_id = ?1",
+            [id],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)),
+        )
+        .optional()?;
+    Ok(source.unwrap_or_else(|| (UNKNOWN.into(), None)))
 }
 
 pub(super) fn resolve_proposal(db: &Transaction<'_>, id: &str) -> Result<ReviewSource> {

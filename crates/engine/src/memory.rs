@@ -5,8 +5,13 @@
 //! Approved writes update disk without altering the conversation's pinned prompt.
 //! Source: NousResearch/hermes-agent caafe5389ae585ef77387a962aee05b1bcf17029.
 
+mod admin;
 mod persistence;
 mod scan;
+mod sources;
+
+pub use admin::{Forgotten, NoteEntry, Notes, NotesListing, NotesRefusal, NotesTarget};
+pub use sources::entry_id;
 
 use anyhow::{Result, ensure};
 use serde_json::{Map, Value, json};
@@ -128,6 +133,13 @@ pub struct MemoryStore {
     snapshot: [String; 2],
     warnings: Vec<String>,
     consolidation_failures: usize,
+    /// The notes generation the snapshot was read at; a host change advances it.
+    generation: u64,
+    /// The project the host bound this conversation to, and its notes block.
+    project: Option<String>,
+    project_snapshot: String,
+    /// The conversation whose approved writes this store attributes.
+    source_session: Option<String>,
 }
 
 impl MemoryStore {
@@ -145,36 +157,64 @@ impl MemoryStore {
             snapshot: Default::default(),
             warnings: Vec::new(),
             consolidation_failures: 0,
+            generation: 0,
+            project: None,
+            project_snapshot: String::new(),
+            source_session: None,
         };
+        store.load_snapshot();
+        Ok(store)
+    }
+
+    fn load_snapshot(&mut self) {
+        self.generation = sources::generation(&self.dir);
+        self.warnings.clear();
+        self.snapshot = Default::default();
         for target in [Target::Memory, Target::User] {
-            if !store.enabled(target) {
+            if !self.enabled(target) {
                 continue;
             }
-            match store.read(target) {
+            match self.read(target) {
                 Ok(raw) => {
                     let entries = parse_entries(&raw);
-                    let sanitized = entries.iter().map(|entry| {
-                        if entry.starts_with("[BLOCKED:") { return entry.clone(); }
-                        let findings = scan::findings(entry);
-                        if findings.is_empty() { entry.clone() } else {
-                            format!("[BLOCKED: {} entry contained threat pattern(s): {}. Removed from system prompt; use memory(action=remove, target='{}') to delete the original.]", target.filename(), findings.join(", "), target.name())
-                        }
-                    }).collect::<Vec<_>>();
-                    store.snapshot[target.index()] = store.render_block(target, &sanitized);
-                    if char_count(&entries) > store.limit(target) {
-                        store.warnings.push(format!(
+                    self.snapshot[target.index()] = self.render_block(target, &sanitized(target, &entries));
+                    if char_count(&entries) > self.limit(target) {
+                        self.warnings.push(format!(
                             "{} exceeds its char limit; existing values were preserved",
                             target.filename()
                         ));
                     }
                 }
-                Err(error) => store.warnings.push(format!(
+                Err(error) => self.warnings.push(format!(
                     "Could not load {}: {error}; writes will refuse unreadable content",
                     target.filename()
                 )),
             }
         }
-        Ok(store)
+        self.project_snapshot = match &self.project {
+            Some(id) if self.config.memory_enabled => {
+                let dir = admin::project_dir(&self.dir, id);
+                let entries = if dir.is_dir() {
+                    persistence::read(&dir, Target::Memory.filename()).map(|raw| parse_entries(&raw)).unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                render_project_block(&sanitized(Target::Memory, &entries))
+            }
+            _ => String::new(),
+        };
+    }
+
+    /// Bind the conversation this store serves: approved writes record `session_id`, and the
+    /// notes of `project_id`, which the host assigned the conversation, join its context. The
+    /// model cannot choose either.
+    pub fn bind(&mut self, session_id: Option<&str>, project_id: Option<&str>) {
+        self.source_session = session_id.map(str::to_owned);
+        let project = project_id.filter(|id| admin::valid_project_id(id)).map(str::to_owned);
+        if project != self.project {
+            self.project = project;
+            self.load_snapshot();
+        }
     }
 
     /// Static listing schema with both targets enabled, for callers that
@@ -222,12 +262,18 @@ impl MemoryStore {
         Some(json!({"type":"function","function":schema}))
     }
 
+    /// Start a turn. Notes the host changed since the snapshot was read are reloaded, so a
+    /// corrected or forgotten note never reaches a later turn of an open conversation.
     pub fn reset_turn(&mut self) {
         self.consolidation_failures = 0;
+        if sources::generation(&self.dir) != self.generation {
+            self.load_snapshot();
+        }
     }
     pub fn frozen_context(&self) -> Vec<String> {
         self.snapshot
             .iter()
+            .chain(std::iter::once(&self.project_snapshot))
             .filter(|block| !block.is_empty())
             .cloned()
             .collect()
@@ -337,6 +383,10 @@ impl MemoryStore {
         }
         // A duplicate add is a true no-op, including for a store over a lowered cap.
         if plan.entries != before {
+            let added = plan.entries.iter().filter(|entry| !before.contains(entry))
+                .map(|entry| (entry.clone(), sources::Source::now(sources::Origin::Agent, self.source_session.clone())))
+                .collect();
+            sources::save(&self.dir, target.filename(), &plan.entries, added)?;
             persistence::write(
                 &self.dir,
                 target.filename(),
@@ -734,6 +784,24 @@ fn parse_operations(
         });
     }
     Ok((operations, single))
+}
+
+fn sanitized(target: Target, entries: &[String]) -> Vec<String> {
+    entries.iter().map(|entry| {
+        if entry.starts_with("[BLOCKED:") { return entry.clone(); }
+        let findings = scan::findings(entry);
+        if findings.is_empty() { entry.clone() } else {
+            format!("[BLOCKED: {} entry contained threat pattern(s): {}. Removed from system prompt; use memory(action=remove, target='{}') to delete the original.]", target.filename(), findings.join(", "), target.name())
+        }
+    }).collect()
+}
+
+fn render_project_block(entries: &[String]) -> String {
+    if entries.is_empty() {
+        return String::new();
+    }
+    let separator = "═".repeat(46);
+    format!("{separator}\nPROJECT NOTES (saved by the owner for this project)\n{separator}\n{}", entries.join(ENTRY_DELIMITER))
 }
 
 fn parse_entries(raw: &str) -> Vec<String> {

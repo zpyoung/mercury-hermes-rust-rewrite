@@ -181,6 +181,20 @@ impl PythonSource {
 }
 
 /// Why a managed build offers no plugin memory provider.
+/// Reliquary is refused, and listed as unsupported, in a managed build.
+fn reliquary_refusal(managed: bool, choice: &MemoryProvider) -> Option<hermes_engine::managed::Capability> {
+    (managed && *choice == MemoryProvider::Reliquary).then_some(hermes_engine::managed::Capability::ReliquaryMemory)
+}
+
+#[cfg(test)]
+#[test]
+fn only_a_managed_build_refuses_reliquary() {
+    use hermes_engine::managed::Capability;
+    assert_eq!(reliquary_refusal(true, &MemoryProvider::Reliquary), Some(Capability::ReliquaryMemory));
+    assert_eq!(reliquary_refusal(true, &MemoryProvider::Notes), None);
+    assert_eq!(reliquary_refusal(false, &MemoryProvider::Reliquary), None);
+}
+
 fn managed_memory_refusal() -> String {
     hermes_engine::managed::Unsupported(hermes_engine::managed::Capability::PythonMemory).to_string()
 }
@@ -210,7 +224,10 @@ impl Shared {
             let offered = native_available
                 || (stock_plugins::has_memory_plugin()
                     && settings.memory_provider != MemoryProvider::Reliquary);
-            if choice == MemoryProvider::Reliquary && !offered {
+            if let Some(refused) = reliquary_refusal(hermes_engine::managed::MANAGED, &choice) {
+                json!({"id":choice.as_id(),"label":choice.to_string(),"status":"unsupported",
+                    "reason":hermes_engine::managed::Unsupported(refused).to_string()})
+            } else if choice == MemoryProvider::Reliquary && !offered {
                 json!({"id":choice.as_id(),"label":choice.to_string(),"status":"unavailable",
                     "reason":"Native Reliquary is unavailable for this profile"})
             } else {
@@ -306,6 +323,9 @@ impl Shared {
             MemoryProvider::from_id(id).map_err(|error| RpcError::invalid(error.to_string()))?;
         if matches!(choice, MemoryProvider::Plugin(_)) && hermes_engine::managed::MANAGED {
             return Err(RpcError::capability(hermes_engine::managed::Capability::PythonMemory));
+        }
+        if let Some(refused) = reliquary_refusal(hermes_engine::managed::MANAGED, &choice) {
+            return Err(RpcError::capability(refused));
         }
         if let MemoryProvider::Plugin(id) = &choice
             && !self

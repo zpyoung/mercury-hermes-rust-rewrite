@@ -98,6 +98,9 @@ async fn a_hostile_profile_cannot_start_python_or_reach_the_plugin_catalog() {
         ("memory.provider.set", json!({"provider":choice}), "python_memory"),
         ("config.set", json!({"key":"memory_provider","value":choice}), "python_memory"),
         ("config.set", json!({"key":"plugin_auto_update","value":true}), "plugin_auto_update"),
+        ("memory.provider.set", json!({"provider":"reliquary"}), "reliquary_memory"),
+        ("config.set", json!({"key":"memory_provider","value":"reliquary"}), "reliquary_memory"),
+        ("skill.curator.consolidate", json!({"target":"a","members":["b"]}), "unmetered_skill_drafting"),
     ] {
         let error = gateway.shared.dispatch(method, &params, &owner).await.err()
             .unwrap_or_else(|| panic!("{method} {params} was accepted"));
@@ -123,6 +126,9 @@ async fn a_hostile_profile_cannot_start_python_or_reach_the_plugin_catalog() {
     let row = providers["providers"].as_array().unwrap().iter().find(|row| row["id"] == choice).unwrap();
     assert_eq!(row["status"], "unsupported", "{providers}");
     assert!(row["reason"].as_str().unwrap().contains("unsupported_capability: python_memory"));
+    let reliquary = providers["providers"].as_array().unwrap().iter().find(|row| row["id"] == "reliquary").unwrap();
+    assert_eq!(reliquary["status"], "unsupported", "{providers}");
+    assert!(reliquary["reason"].as_str().unwrap().contains("unsupported_capability: reliquary_memory"));
     assert!(handoffs(home.path()).is_empty(), "the Python memory provider received a turn");
 
     let catalog = hermes_engine::plugins::updates::run(home.path()).await.unwrap_err();

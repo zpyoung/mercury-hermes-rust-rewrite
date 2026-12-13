@@ -23,10 +23,17 @@ pub use index::description_limit;
 pub(crate) use index::clip as clip_description;
 
 mod curation;
+mod freshness;
+mod pins;
 mod provenance;
 mod rollback;
+mod transfer;
 
 pub use curation::{CuratorPolicy, CuratorStatus};
+pub use freshness::ReviewState;
+pub use pins::{SKILL_CHANGED, TurnPins};
+pub use transfer::{SkillTransfer, TRANSFER_FORMAT, TransferProvenance, TransferRefusal, files_digest};
+pub(crate) use pins::{current as current_pins, scope as scope_pins};
 pub use provenance::{ProposalOrigin, ProposalSource, SkillSource, SkillUse};
 
 const DOCUMENT: &str = "managed-skills";
