@@ -35,7 +35,8 @@ jobs:
             sw_vers
           } | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Engine notes, skill pins, review freshness and transfer
-        run: cargo test --locked -p hermes-engine --lib --no-fail-fast -- memory:: managed_skills managed_skill_tool managed::
+        run: |
+          cargo test --locked -p hermes-engine --lib --no-fail-fast -- memory:: managed_skills managed_skill_tool managed::
       - name: Gateway notes, review and refusal methods
         run: |
           cargo test --locked -p hermes-gateway-core --lib --no-fail-fast -- \
