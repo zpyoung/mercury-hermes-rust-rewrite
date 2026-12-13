@@ -181,7 +181,8 @@ impl Notes {
                     recorded_ms: source.map(|source| source.recorded_ms),
                     id,
                     text,
-                })
+                }
+            })
             .collect();
         Ok(NotesListing { revision: ledger.revision, entries })
     }

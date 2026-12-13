@@ -79,8 +79,8 @@ impl Shared {
                         value["stale"] = json!(stale);
                         if let Some(changes) = value["changes"].as_array_mut() {
                             for change in changes {
-                                let name = change["name"].as_str().unwrap_or_default();
-                                change["current_revision"] = json!(current.get(name).copied().flatten());
+                                let revision = change["name"].as_str().and_then(|name| current.get(name).copied().flatten());
+                                change["current_revision"] = json!(revision);
                             }
                         }
                         value
