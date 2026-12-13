@@ -20,6 +20,8 @@ export function installRootWrapper() {
     encoding: 'utf8'
   }).trim()
   const path = join(dir, 'exec-trace.sh')
+  // readable by the smoke user so it can check the copy; still writable only by root
+  execFileSync('/usr/bin/sudo', ['-n', '/bin/chmod', '0755', dir])
   execFileSync('/usr/bin/sudo', ['-n', '/usr/bin/install', '-o', 'root', '-g', 'wheel', '-m', '0555', WRAPPER, path])
   return {
     path,

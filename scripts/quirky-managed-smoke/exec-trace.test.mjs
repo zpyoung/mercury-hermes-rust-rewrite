@@ -4,6 +4,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { statSync } from 'node:fs'
+import { dirname } from 'node:path'
 import { installRootWrapper, processExists, startExecTrace } from './exec-trace.mjs'
 
 const ticker = (onTerm) => ['/bin/sh', '-c', `trap '${onTerm}' TERM; while :; do echo tick; sleep 0.2; done`]
@@ -56,6 +57,9 @@ test('the root-owned wrapper runs as root, stops by its own PID and is removed',
     const stat = statSync(installed.path)
     assert.equal(stat.uid, 0)
     assert.equal(stat.mode & 0o777, 0o555)
+    const dir = statSync(dirname(installed.path))
+    assert.equal(dir.uid, 0)
+    assert.equal(dir.mode & 0o022, 0, 'only root can change the directory')
     const trace = await startExecTrace({ wrapper: installed.path, command: ['/bin/sh', '-c', 'id -u; ' + COOPERATIVE[2]], graceSeconds: 2 })
     assert.equal(trace.lines[0], '0', 'the tracer runs as root')
     const { tracer } = trace.pids()
