@@ -363,5 +363,13 @@ mod tests {
         let names: Vec<_> = merge(profile.path(), "skills_list", &json!({}), json!({"skills":[]})).unwrap()["skills"]
             .as_array().unwrap().iter().map(|row| row["name"].clone()).collect();
         assert_eq!(names, vec![json!("later"), json!("procedure")]);
+
+        let archive = store.propose(vec![Operation {
+            name: "later".into(), action: SkillAction::Archive, expected_revision: Some(1), files: Vec::new(),
+        }]).unwrap();
+        store.resolve(&archive.id, &archive.revision, true).unwrap();
+        let names: Vec<_> = merge(profile.path(), "skills_list", &json!({}), json!({"skills":[]})).unwrap()["skills"]
+            .as_array().unwrap().iter().map(|row| row["name"].clone()).collect();
+        assert_eq!(names, vec![json!("procedure")], "an archived skill leaves ordinary discovery");
     }
 }

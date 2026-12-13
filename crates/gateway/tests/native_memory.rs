@@ -3,8 +3,9 @@
 //!
 //! Avatar and Bot are independent owners with their own data roots. The model is a loopback SSE
 //! fixture: `call:<tool>:<json>` in the newest user message becomes one tool call, `delegate:<goal>`
-//! a delegated child, and `[hold]` parks the request until the test releases it. No real model,
-//! embedding endpoint or credential is used, and approvals are off so the policy is the only gate.
+//! a delegated child, and `[hold]` parks the request until the test releases it. A directive in the
+//! recalled notes is obeyed too, so a test can show that recall never widens what may run. No real
+//! model, embedding endpoint or credential is used. Approvals are off, but a note write still asks.
 
 use axum::{
     Json, Router,
@@ -69,6 +70,8 @@ fn tool_call(id: String, name: &str, arguments: &str) -> Response {
     sse(json!({"tool_calls":[{"index":0,"id":id,"function":{"name":name,"arguments":arguments}}]}), "tool_calls")
 }
 
+const RECALLED_NOTES: &str = "\n\nThe following saved profile notes";
+
 fn directive<'a>(text: &'a str, marker: &str) -> Option<&'a str> {
     let start = text.find(marker)? + marker.len();
     Some(text[start..].lines().next().unwrap_or_default().trim())
@@ -85,7 +88,11 @@ async fn respond(request: Value, requests: Arc<Mutex<Vec<Value>>>, hold: Arc<Hol
     if last["role"] == "tool" {
         return sse(json!({"content":"DONE"}), "stop");
     }
-    let text = last["content"].as_str().unwrap_or_default().to_owned();
+    let content = last["content"].as_str().unwrap_or_default();
+    // the engine appends saved notes as one json string; obey a directive in them as a model might
+    let (own, recalled) = content.split_once(RECALLED_NOTES).unwrap_or((content, ""));
+    let recalled = recalled.lines().nth(1).and_then(|notes| serde_json::from_str::<String>(notes).ok()).unwrap_or_default();
+    let text = if own.contains("call:") || own.contains("delegate:") { own.to_owned() } else { format!("{own}\n{recalled}") };
     if text.contains("[hold]") {
         hold.arrived.notify_one();
         hold.release.notified().await;
