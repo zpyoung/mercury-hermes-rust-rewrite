@@ -1,16 +1,10 @@
 //! The managed build refuses the legacy Python bridge at its real entry, before it looks for an
 //! agent or starts anything, even with a discoverable agent on PATH and under HOME.
 use super::*;
+use super::python_fixtures::{executable, require_ready, sentinel};
 
 /// Set in the child test process to the fixture root.
 const BRIDGE_CHILD: &str = "HERMES_TEST_MANAGED_BRIDGE_CHILD";
-
-fn executable(path: &Path, text: &str) {
-    use std::os::unix::fs::PermissionsExt;
-    fs::create_dir_all(path.parent().unwrap()).unwrap();
-    fs::write(path, text).unwrap();
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
-}
 
 #[test]
 fn the_managed_bridge_is_refused_with_a_typed_error_and_starts_nothing() {
@@ -29,7 +23,7 @@ fn the_managed_bridge_is_refused_with_a_typed_error_and_starts_nothing() {
     let root = tempfile::tempdir().unwrap();
     let root = root.path().canonicalize().unwrap();
     let marker = root.join("launched.log");
-    let sentinel = format!("#!/bin/sh\necho \"$0\" >> '{}'\nexit 97\n", marker.display());
+    let sentinel = sentinel(&marker);
     let agent = root.join("agent");
     fs::create_dir_all(agent.join("hermes_cli")).unwrap();
     executable(&root.join("bin/python3"), &sentinel);
@@ -39,6 +33,11 @@ fn the_managed_bridge_is_refused_with_a_typed_error_and_starts_nothing() {
     executable(&root.join("home/.hermes/hermes-agent/.venv/bin/python"), &sentinel);
     fs::create_dir_all(root.join("home/.hermes/hermes-agent/hermes_cli")).unwrap();
     executable(&root.join("host/hermes-python-host"), &sentinel);
+    require_ready(&marker, &[
+        root.join("bin/python3"),
+        root.join("home/.hermes/hermes-agent/.venv/bin/python"),
+        root.join("host/hermes-python-host"),
+    ]);
     let output = Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "plugins::managed_bridge_tests::the_managed_bridge_is_refused_with_a_typed_error_and_starts_nothing", "--nocapture"])
         .env(BRIDGE_CHILD, &root)

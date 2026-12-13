@@ -24,6 +24,10 @@ pub mod updates;
 mod desktop;
 #[cfg(test)]
 mod provenance_tests;
+#[cfg(test)]
+mod bridge_source_tests;
+#[cfg(all(test, unix))]
+mod python_fixtures;
 #[cfg(all(test, unix, not(feature = "quirky-managed")))]
 mod python_discovery_tests;
 #[cfg(all(test, unix, feature = "quirky-managed"))]
@@ -1318,6 +1322,13 @@ fn bridge_env(plugin_root: &Path, data: &Path, config_env: &[(String, String)], 
     env
 }
 
+/// Writes the bridge source into the plugin's data directory unless it is already there unchanged.
+fn write_bridge_source(data: &Path, source: &str) -> Result<PathBuf> {
+    let bridge = data.join("python_plugin_bridge.py");
+    if fs::read_to_string(&bridge).ok().as_deref() != Some(source) { fs::create_dir_all(data)?; fs::write(&bridge, source)?; }
+    Ok(bridge)
+}
+
 /// The installed-agent compatibility path serves legacy tools. A managed build refuses it before
 /// looking for an agent, and carries no bridge source to write.
 async fn connect_python_bridge(plugin_root: &Path, data: &Path, packages: &Path, config_env: &[(String, String)], profile: (&Path, &str), prefix: &str, admission: PluginAdmission) -> Result<Mcp> {
@@ -1325,8 +1336,7 @@ async fn connect_python_bridge(plugin_root: &Path, data: &Path, packages: &Path,
     let env = bridge_env(plugin_root, data, config_env, profile);
     let (python, agent) = python_hermes().context("The installed Hermes agent is unavailable")?;
     let source = BRIDGE.context("This build carries no Python plugin bridge")?;
-    let bridge = data.join("python_plugin_bridge.py");
-    if fs::read_to_string(&bridge).ok().as_deref() != Some(source) { fs::create_dir_all(data)?; fs::write(&bridge, source)?; }
+    let bridge = write_bridge_source(data, source)?;
     let args = vec!["-I".to_owned(), "-B".to_owned(), bridge.to_string_lossy().into_owned(), agent.to_string_lossy().into_owned(), plugin_root.to_string_lossy().into_owned(), packages.to_string_lossy().into_owned()];
     Mcp::connect_installed_stdio(Stdio { command: python.to_string_lossy().into_owned(), args, env, cwd: plugin_root.to_path_buf() }, prefix, admission).await
         .context("Installed Hermes agent tool bridge failed")

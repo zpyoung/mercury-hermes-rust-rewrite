@@ -35,7 +35,8 @@ jobs:
         run: |
           tc=$(cat packaging/quirky/rust-toolchain)
           cargo "+$tc" test --locked -p hermes-engine --features quirky-managed --lib --no-fail-fast -- \
-            managed:: cron::script::tests::managed_build mcp::tests::managed_build plugins::managed_bridge_tests
+            managed:: cron::script::tests::managed_build mcp::tests::managed_build plugins::managed_bridge_tests \
+            plugins::python_fixtures plugins::bridge_source_tests
       - name: Gateway gates, managed build
         run: |
           tc=$(cat packaging/quirky/rust-toolchain)
@@ -64,7 +65,8 @@ jobs:
           HERMES_PYTHON_HOST: ${{ github.workspace }}/target/debug/hermes-python-host
         run: |
           tc=$(cat packaging/quirky/rust-toolchain)
-          cargo "+$tc" test --locked -p hermes-engine --lib --no-fail-fast -- managed:: cron::script::tests
+          cargo "+$tc" test --locked -p hermes-engine --lib --no-fail-fast -- managed:: cron::script::tests \
+            plugins::python_fixtures plugins::bridge_source_tests plugins::python_discovery_tests
           cargo "+$tc" test --locked -p hermes-gateway-core --lib --no-fail-fast -- \
             plugin_updates build_info_tests methods::tests::only_a_managed_build python_memory::tests
 
@@ -181,6 +183,10 @@ jobs:
         run: |
           archive=$(ls "$RUNNER_TEMP"/dist/*.tar.gz)
           packaging/quirky/verify-archive.sh "$archive" "$archive.manifest.json" "$EXPECTED_SHA" "$RUNNER_TEMP/app"
+      - name: Test the exec-trace wrapper
+        env:
+          QM_REQUIRE_SUDO: '1'
+        run: node --test scripts/quirky-managed-smoke/exec-trace.test.mjs
       - name: Run the smoke rounds
         run: |
           node --version

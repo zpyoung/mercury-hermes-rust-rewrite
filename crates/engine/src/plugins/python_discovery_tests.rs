@@ -1,15 +1,9 @@
 //! Python discovery and the legacy bridge in the standard build, each case in its own process.
 use super::*;
+use super::python_fixtures::executable;
 
 /// Set in a child test process to the fixture root and the case it checks.
 const PYTHON_CHILD: &str = "HERMES_TEST_PYTHON_DISCOVERY_CHILD";
-
-fn executable(path: &Path, text: &str) {
-    use std::os::unix::fs::PermissionsExt;
-    fs::create_dir_all(path.parent().unwrap()).unwrap();
-    fs::write(path, text).unwrap();
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
-}
 
 /// The discovery paths read PATH, HOME and HERMES_PYTHON_HOST, so each case runs in its own
 /// test process with only the fixture's values. Nothing in the fixtures is a real Python:

@@ -10,6 +10,8 @@ This fork builds the Quirky managed gateway from upstream `itsflownium/mercury-h
 - `crates/engine/src/plugins.rs`: `python_host` and `python_hermes` find nothing, Python plugin installs are refused, and the Python plugin bridge isn't compiled in.
 - `crates/engine/src/plugins/runtime.rs`: Python plugin workers and the legacy bridge are refused before any process starts.
 - `crates/engine/src/plugins/updates.rs`: the remote plugin catalog isn't fetched.
+- `crates/engine/src/plugins/bridge_source_tests.rs`: the legacy bridge source is written when missing or changed and reused when current.
+- `crates/engine/src/plugins/python_fixtures.rs`: the sentinel fixture scripts the discovery and managed-bridge tests share, with a readiness check that each one runs and records its launch.
 - `crates/engine/src/plugins/managed_bridge_tests.rs`: the managed build refuses the legacy bridge at its entry with a typed error and launches no sentinel.
 - `crates/engine/src/plugins/python_discovery_tests.rs`: standard-build tests for Python discovery, the legacy bridge and package installs, each case in its own process with fixture shell scripts in place of Python.
 - `crates/engine/src/plugin_worker.rs`, `crates/engine/src/mcp.rs`: a worker or stdio MCP server that would run Python is refused before spawning.

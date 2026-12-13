@@ -13,7 +13,7 @@
 //
 // Usage: node smoke.mjs --binary <dir>/hermes-gateway --out <evidence-dir>
 // Writes <out>/smoke-results.json and exits non-zero when any check fails.
-import { spawn, spawnSync, execFileSync } from 'node:child_process'
+import { spawn, execFileSync } from 'node:child_process'
 import {
   mkdirSync,
   mkdtempSync,
@@ -31,6 +31,7 @@ import { randomUUID } from 'node:crypto'
 import { createInterface } from 'node:readline'
 import { FakeProvider, FakeQuirkyMcp } from './fake-services.mjs'
 import { mintPrivateTicket, GatewayClient } from './gateway-client.mjs'
+import { installRootWrapper, startExecTrace } from './exec-trace.mjs'
 
 const { values: opts } = parseArgs({
   options: { binary: { type: 'string' }, out: { type: 'string' } }
@@ -187,48 +188,14 @@ function processTree(pid) {
 
 const PYTHON_PATH = /\/(python[0-9.]*w?|pypy[0-9.]*|pip[0-9.]*|uvx?|hermes-python-host)(\s|$)/
 
-/**
- * System-wide exec trace (fs_usage, as M01 used) for one phase. It records attempted launches,
- * refused ones included, so a launch the sandbox blocks is still seen. Needs passwordless sudo.
- */
-async function startExecTrace() {
-  const lines = []
-  let ready = false
-  // sudo does not relay a signal sent from its own process group, so the tracer gets its own.
-  const child = spawn('/usr/bin/sudo', ['-n', '/usr/bin/fs_usage', '-w', '-f', 'exec'], {
-    stdio: ['ignore', 'pipe', 'pipe'],
-    detached: true
-  })
-  const exited = new Promise((r) => child.once('exit', () => r(true)))
-  createInterface({ input: child.stdout }).on('line', (line) => {
-    ready = true
-    lines.push(line)
-  })
-  const stderr = []
-  child.stderr.on('data', (c) => stderr.push(c))
-  // fs_usage prints nothing until something execs; give it a moment to attach, then exec once.
-  await new Promise((r) => setTimeout(r, 2000))
-  execFileSync('/bin/echo', ['trace-ready'])
-  await new Promise((r) => setTimeout(r, 1000))
-  return {
-    alive: () => child.exitCode === null && ready,
-    error: () => Buffer.concat(stderr).toString().slice(-500),
-    /** Stops the trace and returns its lines; `stopped` is false if it had to be killed. */
-    async stop() {
-      await new Promise((r) => setTimeout(r, 1500))
-      if (child.exitCode !== null) return { lines, stopped: false }
-      child.kill('SIGINT')
-      const timeout = new Promise((r) => setTimeout(() => r(false), 15000))
-      const stopped = await Promise.race([exited, timeout])
-      if (!stopped) {
-        spawnSync('/usr/bin/sudo', ['-n', '/usr/bin/pkill', '-KILL', '-x', 'fs_usage'])
-        child.kill('SIGKILL')
-        await Promise.race([exited, new Promise((r) => setTimeout(r, 5000))])
-      }
-      return { lines, stopped }
-    },
-    pythonLaunches: () => lines.filter((l) => /exec|spawn/i.test(l) && PYTHON_PATH.test(l))
-  }
+/** Python launch attempts in one phase's exec trace (fs_usage, as M01 used), refused ones included. */
+function pythonLaunches(lines) {
+  return lines.filter((l) => /exec|spawn/i.test(l) && PYTHON_PATH.test(l))
+}
+
+/** One phase's exec trace, through the root-owned wrapper; needs passwordless sudo. */
+function traceExec() {
+  return startExecTrace({ wrapper: traceWrapper.path, probe: () => execFileSync('/bin/echo', ['trace-ready']) })
 }
 
 /** Seatbelt denials logged since `since` for one process name; recorded as evidence only. */
@@ -310,7 +277,7 @@ async function round(name) {
     ...extraEnv
   }
   const since = logTime()
-  const trace = await startExecTrace()
+  const trace = await traceExec()
   check(name, 'the exec tracer is running', trace.alive(), trace.error())
   const gateway = await startGateway({
     binary,
@@ -439,8 +406,8 @@ async function round(name) {
     await mcp.close()
   }
   const traced = await trace.stop()
-  const launches = trace.pythonLaunches()
-  check(name, 'the exec tracer stopped on request', traced.stopped, trace.error())
+  const launches = pythonLaunches(traced.lines)
+  check(name, 'the exec tracer stopped on request', traced.stopped, { exit: traced.exit, gone: traced.gone, log: trace.error() })
   check(name, 'the exec trace saw activity and no Python launch attempt', traced.lines.length > 0 && launches.length === 0, launches.slice(0, 20))
   const launched = existsSync(marker) ? readFileSync(marker, 'utf8').split('\n').filter(Boolean) : []
   check(name, 'zero sentinel launches', launched.length === 0, launched)
@@ -471,7 +438,7 @@ async function sandboxControl() {
   const root = mkdtempSync(join('/private/tmp', 'qm-control-'))
   const profile = sandboxProfile(root, { denyPython: true })
   const since = logTime()
-  const trace = await startExecTrace()
+  const trace = await traceExec()
   check('control', 'the exec tracer is running', trace.alive(), trace.error())
   let refused = false
   try {
@@ -480,8 +447,8 @@ async function sandboxControl() {
     refused = true
   }
   const traced = await trace.stop()
-  check('control', 'the exec tracer stopped on request', traced.stopped, trace.error())
-  const seen = trace.pythonLaunches()
+  check('control', 'the exec tracer stopped on request', traced.stopped, { exit: traced.exit, gone: traced.gone, log: trace.error() })
+  const seen = pythonLaunches(traced.lines)
   check('control', 'the clean-round sandbox refuses a direct python3 launch', refused)
   check('control', 'the exec trace sees that refused launch', seen.some((l) => /python3/.test(l)), seen.slice(0, 5))
   await new Promise((r) => setTimeout(r, 3000))
@@ -492,9 +459,14 @@ async function sandboxControl() {
 
 const evidence = []
 let controlLog = []
-await sandboxControl()
-for (const name of ['clean', 'sentinel']) {
-  evidence.push(await round(name))
+const traceWrapper = installRootWrapper()
+try {
+  await sandboxControl()
+  for (const name of ['clean', 'sentinel']) {
+    evidence.push(await round(name))
+  }
+} finally {
+  check('cleanup', 'the root-owned trace wrapper is removed', traceWrapper.remove())
 }
 const failed = checks.filter((c) => c.result !== 'pass')
 const binarySha = execFileSync('/usr/bin/shasum', ['-a', '256', opts.binary], { encoding: 'utf8' }).split(' ')[0]
