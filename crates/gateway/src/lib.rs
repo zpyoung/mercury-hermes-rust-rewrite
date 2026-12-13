@@ -3353,6 +3353,7 @@ impl Shared {
         let turn_policy = self.turn_policy(&id);
         let controls = hermes_engine::TurnControls {
             execution_policy: turn_policy.clone().ok().flatten(),
+            skill_pins: None,
             restricted,
             unattended: admission.unattended,
             corrections: lock(&session.view).corrections.as_ref().map(|(_, receiver)| receiver.clone()),
