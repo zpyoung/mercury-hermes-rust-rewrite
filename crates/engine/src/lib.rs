@@ -23,6 +23,7 @@ pub use hermes_warlock_tools::tool_specs as warlock_tool_specs;
 pub use hosted_effects::HostedEffectUnconfirmed;
 pub mod db;
 pub mod execution_policy;
+pub mod mcp_session;
 mod offered_tools;
 use offered_tools::{mcp_offered_specs, native_tool_specs};
 mod file_lock;
@@ -799,7 +800,7 @@ impl Session {
         let policy_binding = controls.execution_policy.as_ref();
         // Enabled catalog plugins (Agent Plugins v1) add their MCP servers; one that fails is skipped.
         let (mut mcp, mcp_sources, _) = if allow_tools {
-            execution_policy::connect_mcp(&self.profile_root, &self.settings, runtime.as_ref(), policy_binding.map(|binding| binding.policy()), Some(events)).await
+            execution_policy::connect_mcp(&self.profile_root, &self.settings, runtime.as_ref(), policy_binding.map(|binding| binding.policy()), policy_binding.and_then(execution_policy::PolicyBinding::mcp_session), Some(events)).await
         } else {
             Default::default()
         };

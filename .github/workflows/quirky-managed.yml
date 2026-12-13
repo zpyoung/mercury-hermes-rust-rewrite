@@ -202,7 +202,7 @@ jobs:
   retain:
     name: Retain the qualified artifact and check the previous one
     needs: [managed-tests, standard-tests, smoke]
-    if: ${{ !inputs.smoke_artifact_run }}
+    if: ${{ !inputs.smoke_artifact_run && (github.ref == 'refs/heads/avatar-bots-mercury' || github.ref == 'refs/heads/main') }}
     runs-on: macos-15
     timeout-minutes: 20
     permissions:

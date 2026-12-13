@@ -105,7 +105,7 @@ use tokio::{
 use uuid::Uuid;
 
 const PROTOCOL: &str = "hermes-gateway-v1";
-const RUNTIME_CAPABILITIES: &[&str] = &["session-authority-v1", "rust-engine-subset-v1", "event-replay-v1", "session-recovery-v1", "execution-policy-v1"];
+const RUNTIME_CAPABILITIES: &[&str] = &["session-authority-v1", "rust-engine-subset-v1", "event-replay-v1", "session-recovery-v1", "execution-policy-v1", hermes_engine::mcp_session::EXTENSION];
 const TICKET_PREFIX: &str = "hermes-gateway-ticket.";
 const TICKET_TTL: Duration = Duration::from_secs(30);
 const MAX_SESSIONS: usize = 64;
@@ -1850,6 +1850,7 @@ impl Shared {
             "runtime.describe" => {
                 let mut result = json!({"instance_id":self.instance_id,"profile_id":self.profile_id,"authority_epoch":self.authority_epoch,"capabilities":RUNTIME_CAPABILITIES,"skin":{}});
                 result["authorization"] = self.policy_description();
+                result["mcp_session_binding"] = hermes_engine::mcp_session::description();
                 result["hosted_room_execution"] = json!(self.can_execute_hosted_rooms(peer).await);
                 if !peer.scoped() {
                     result["session_create"] = json!({"sources":["cli","tui","gui","acp","tool","oneshot"],"parameters":["request_id","source","cwd","model","provider","title","cols"]});
@@ -3350,7 +3351,7 @@ impl Shared {
         }
         // Revocation and invalidation reach queued turns here, before any provider request.
         let turn_policy = self.turn_policy(&id);
-        let controls = hermes_engine::TurnControls {
+        let mut controls = hermes_engine::TurnControls {
             execution_policy: turn_policy.clone().ok().flatten(),
             restricted,
             unattended: admission.unattended,
@@ -3398,6 +3399,7 @@ impl Shared {
             tools: std::collections::HashSet::new(),
             results: std::collections::HashSet::new(),
         };
+        controls.execution_policy = controls.execution_policy.take().map(|binding| session_policy::for_turn(&binding, &stream.id, stream.unattended));
         self.emit(&session, "message.start", json!({"turn_id":stream.id}));
         self.emit(&session, "session.info", self.info(&session));
         let (tx, rx) = async_channel::bounded(1024);

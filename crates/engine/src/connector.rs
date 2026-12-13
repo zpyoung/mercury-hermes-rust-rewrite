@@ -50,16 +50,21 @@ pub fn save(root:&Path,url:&str,new_key:&str,clear_key:bool)->Result<Summary>{
     temp.persist(root.join("mcp-endpoint.json"))?;
     summary(root)
 }
-pub(crate) async fn connect(root:&Path)->Result<Option<Mcp>>{
+pub(crate) async fn connect(root:&Path)->Result<Option<Mcp>>{ connect_for(root, None).await }
+/// Connect the profile endpoint. With a session grant, only the exact endpoint the host bound is contacted.
+pub(crate) async fn connect_for(root:&Path, session:Option<crate::mcp_session::McpSession>)->Result<Option<Mcp>>{
     let (endpoint,_)=effective(root)?;
     if endpoint.url.trim().is_empty(){return Ok(None)}
     let token=endpoint.token.as_deref().map(crate::secret::unseal).transpose()?;
     let url = validated(&endpoint.url)?;
+    if let Some(session) = &session {
+        ensure!(session.endpoint() == &url, "The profile MCP endpoint is not the endpoint bound to this session");
+    }
     // A new credential can select a different principal at the same URL.
     let owner = crate::prompt_snapshot::identity(&[
         "profile MCP", url.as_str(), endpoint.token.as_deref().unwrap_or_default(),
     ]);
-    let mut server = Mcp::connect(url.as_str(), token).await?;
+    let mut server = Mcp::connect_session(url.as_str(), token, session).await?;
     let filter = crate::settings::ProfileSettings::load(root)?
         .mcp_server_settings
         .remove(url.as_str())

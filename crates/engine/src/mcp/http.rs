@@ -2,7 +2,7 @@ use super::{
     AcknowledgedError, Authority, MAX_BYTES, PluginAdmission, TOOL_TIMEOUT, acknowledges_effect,
     server_reply,
 };
-use crate::{hosted_effects, settings::ProfileSettings};
+use crate::{hosted_effects, mcp_session::McpSession, settings::ProfileSettings};
 use anyhow::{Context, Result, ensure};
 use eventsource_stream::Eventsource;
 use futures_util::StreamExt;
@@ -26,6 +26,8 @@ pub(super) struct Http {
     pub(super) session: Option<String>,
     pub(super) runtime: Handle,
     callback_sensitive: Arc<AtomicBool>,
+    /// The session a host bound to this exact endpoint.
+    pub(super) presented: Option<McpSession>,
 }
 
 impl Http {
@@ -43,6 +45,7 @@ impl Http {
             session: None,
             runtime: Handle::current(),
             callback_sensitive: Arc::default(),
+            presented: None,
         }
     }
 
@@ -63,7 +66,10 @@ impl Http {
         if let Some(token) = &self.token {
             request = request.bearer_auth(token);
         }
-        request
+        match &self.presented {
+            Some(session) => session.session_headers(request),
+            None => request,
+        }
     }
 
     pub(super) fn parallel(&self, version: &str, settings: &ProfileSettings) -> bool {
@@ -115,6 +121,9 @@ impl Http {
                 }
                 if let Some(admission) = admission {
                     admission.check()?;
+                }
+                if let Some(session) = &self.presented {
+                    session.ensure_live()?;
                 }
                 let response = self
                     .request(Method::POST, Some(version))

@@ -288,6 +288,33 @@ The gateway contacts an MCP server only when a grant names its source, so a boun
 
 Binding the same revision again with an identical document revalidates an invalidated binding; a different document at the same revision is refused, and a revoked revision can't be reused. Bindings live only in the gateway process. A restart starts a new `authority_epoch`, so a resumed session is unbound and the host must bind it again. The binding is invalidated when the control-socket connection that bound it closes, after `config.set`, `reload.mcp` or `skills.reload`, when the profile's tool settings, `mcp-endpoint.json` or `plugins/installed.json` change by any route, and when a granted tool's definition changes. A delegated child holds its parent's binding and its own role limits, so it gets the intersection of both. Revoking stops new calls; an OS process a granted `terminal` call already started keeps running until it exits or is stopped. Inventory resolution assumes an attended native turn without Reliquary enrollment, so grant Reliquary-only memory tools with `"required": false`.
 
+
+### Session identity on MCP calls
+
+A host that serves its own MCP bridge on the profile endpoint can learn which session, turn and call each request belongs to, without inferring it from open chats or model claims. The extension is `mcp-session-binding-v1`. `runtime.describe` lists it in `capabilities` and describes it as `"mcp_session_binding":{"contract":"mcp-session-binding-v1","versions":[1],"headers":[...]}`. Enable a bridge only when that member is present. A binding without the grant sends nothing new, so profile MCP calls are unchanged outside it.
+
+The host adds `mcp_session` to `session.policy.bind`, beside the policy document, so `policy_digest` doesn't change:
+
+```json
+{"session_id":"<session_id>","policy":{...},
+ "mcp_session":{"version":1,"endpoint":"http://127.0.0.1:<port>/<path>","capability":"<43 to 512 base64url characters>"}}
+```
+
+The endpoint must be `http` on `127.0.0.1` or `[::1]`, without userinfo, query or fragment, and equal to the profile's configured MCP endpoint. The host draws at least 256 random bits for the capability and issues a new one for every binding. The gateway keeps the capability in memory with the binding only. It never appears in the report, events, `session.info`, the transcript, files or logs, and a tool definition that echoes it isn't offered to the model. The report adds `"mcp_session":{"contract":"mcp-session-binding-v1","version":1}` and leaves out the endpoint, whose path may be private to the host. Refusals carry `error.data.reason`:
+
+| `reason` | Why |
+| --- | --- |
+| `invalid_mcp_session` | Unknown field, missing or malformed member, an endpoint with userinfo, query or fragment, or a session ID that isn't visible ASCII |
+| `unsupported_mcp_session_version` | `version` other than 1 |
+| `mcp_endpoint_not_loopback` | Not `http` on a loopback address literal (`localhost` is refused) |
+| `mcp_endpoint_mismatch` | Not the profile's configured MCP endpoint |
+| `mcp_capability_reused` | This gateway process already accepted that capability, for any session. A bind spends its capability once it passes the checks above, even if discovery then fails |
+| `mcp_session_capacity` | The process has accepted 65,536 capabilities and accepts no more until it restarts |
+
+While the binding is active, every request a turn of that session sends to that exact endpoint carries three headers: `Mercury-Session` (the session ID), `Mercury-Policy-Digest` (the binding's `policy_digest`) and `Mercury-Session-Capability`. That includes `initialize`, notifications, `tools/list` and the closing `DELETE`, and the inventory resolution `session.policy.bind` runs, so the bridge can scope what it lists. Each tool request (`tools/call`, `resources/list`, `resources/read`, `prompts/list`, `prompts/get`) also carries `Mercury-Turn`, the admission ID that `message.start` reports as `turn_id`, `Mercury-Call`, 32 lowercase hexadecimal digits new for every call, and `Mercury-Call-Origin`: `interactive`, `unattended` for scheduled, channel, peer and other unattended turns, or `delegated` for a delegated child, which carries its parent's turn. A bridge should refuse a request whose three session headers don't match a live registration, a tool request whose turn isn't an admitted turn of that session, and any `Mercury-Call` it has seen before.
+
+Identity travels only in headers. The gateway removes a model-written `_meta` from generated resource and prompt calls, and a bridge should ignore `_meta` and arguments that claim an identity. Plugin MCP servers, other URLs and redirect targets never receive these headers; redirects aren't followed. A session-bound endpoint gets one call at a time and no lifecycle hooks. Transport errors on it drop the URL, so the endpoint path stays out of reports, transcripts and logs. Before every request the gateway checks the binding again, so nothing more is sent once it is revoked, superseded by a rebind, invalidated by the host disconnecting, a configuration or endpoint change or a tool refresh, or lost in a restart. That holds for queued, scheduled, delegated and background turns too. A call already sent when the binding changes still completes; the bridge must check its registration when it applies the effect. [Conformance vectors](tests/fixtures/mcp-session-binding-v1.json) list the refused grants and the header names.
+
 ## Supported operations
 
 | Methods | Behavior |
@@ -648,7 +675,9 @@ cargo test -p hermes-discord-plugin
 cargo test -p hermes-gateway
 cargo test -p hermes-gateway --test websocket stock_reliquary_enrolls_renames_and_recalls_only_on_request
 cargo test -p hermes-gateway --test session_policy
+cargo test -p hermes-gateway --test mcp_session
 cargo test -p hermes-engine --lib execution_policy
+cargo test -p hermes-engine --lib mcp_session
 cargo test -p hermes-reliquary-plugin --features native
 cargo clippy -p hermes-gateway --all-targets -- -D warnings
 ```
