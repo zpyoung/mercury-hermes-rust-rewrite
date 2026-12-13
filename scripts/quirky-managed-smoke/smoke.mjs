@@ -13,7 +13,7 @@
 //
 // Usage: node smoke.mjs --binary <dir>/hermes-gateway --out <evidence-dir>
 // Writes <out>/smoke-results.json and exits non-zero when any check fails.
-import { spawn, execFileSync } from 'node:child_process'
+import { spawn, spawnSync, execFileSync } from 'node:child_process'
 import {
   mkdirSync,
   mkdtempSync,
@@ -194,7 +194,12 @@ const PYTHON_PATH = /\/(python[0-9.]*w?|pypy[0-9.]*|pip[0-9.]*|uvx?|hermes-pytho
 async function startExecTrace() {
   const lines = []
   let ready = false
-  const child = spawn('/usr/bin/sudo', ['-n', '/usr/bin/fs_usage', '-w', '-f', 'exec'], { stdio: ['ignore', 'pipe', 'pipe'] })
+  // sudo does not relay a signal sent from its own process group, so the tracer gets its own.
+  const child = spawn('/usr/bin/sudo', ['-n', '/usr/bin/fs_usage', '-w', '-f', 'exec'], {
+    stdio: ['ignore', 'pipe', 'pipe'],
+    detached: true
+  })
+  const exited = new Promise((r) => child.once('exit', () => r(true)))
   createInterface({ input: child.stdout }).on('line', (line) => {
     ready = true
     lines.push(line)
@@ -208,11 +213,19 @@ async function startExecTrace() {
   return {
     alive: () => child.exitCode === null && ready,
     error: () => Buffer.concat(stderr).toString().slice(-500),
+    /** Stops the trace and returns its lines; `stopped` is false if it had to be killed. */
     async stop() {
       await new Promise((r) => setTimeout(r, 1500))
+      if (child.exitCode !== null) return { lines, stopped: false }
       child.kill('SIGINT')
-      await new Promise((r) => child.once('exit', r))
-      return lines
+      const timeout = new Promise((r) => setTimeout(() => r(false), 15000))
+      const stopped = await Promise.race([exited, timeout])
+      if (!stopped) {
+        spawnSync('/usr/bin/sudo', ['-n', '/usr/bin/pkill', '-KILL', '-x', 'fs_usage'])
+        child.kill('SIGKILL')
+        await Promise.race([exited, new Promise((r) => setTimeout(r, 5000))])
+      }
+      return { lines, stopped }
     },
     pythonLaunches: () => lines.filter((l) => /exec|spawn/i.test(l) && PYTHON_PATH.test(l))
   }
@@ -427,7 +440,8 @@ async function round(name) {
   }
   const traced = await trace.stop()
   const launches = trace.pythonLaunches()
-  check(name, 'the exec trace saw activity and no Python launch attempt', traced.length > 0 && launches.length === 0, launches.slice(0, 20))
+  check(name, 'the exec tracer stopped on request', traced.stopped, trace.error())
+  check(name, 'the exec trace saw activity and no Python launch attempt', traced.lines.length > 0 && launches.length === 0, launches.slice(0, 20))
   const launched = existsSync(marker) ? readFileSync(marker, 'utf8').split('\n').filter(Boolean) : []
   check(name, 'zero sentinel launches', launched.length === 0, launched)
   // Give the unified log a moment to flush the gateway's denials.
@@ -465,7 +479,8 @@ async function sandboxControl() {
   } catch {
     refused = true
   }
-  await trace.stop()
+  const traced = await trace.stop()
+  check('control', 'the exec tracer stopped on request', traced.stopped, trace.error())
   const seen = trace.pythonLaunches()
   check('control', 'the clean-round sandbox refuses a direct python3 launch', refused)
   check('control', 'the exec trace sees that refused launch', seen.some((l) => /python3/.test(l)), seen.slice(0, 5))
