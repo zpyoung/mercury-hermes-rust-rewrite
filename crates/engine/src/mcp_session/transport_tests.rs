@@ -223,7 +223,9 @@ async fn binding_discovery_lists_with_the_session_but_never_calls() {
     let (url, fixture, _task) = serve(false).await;
     let root = tempfile::tempdir().unwrap();
     crate::connector::save(root.path(), &url, "", false).unwrap();
-    let settings = json!({"mcp_tools":true,"mcp_server_settings":{(url.clone()):{"supports_parallel_tool_calls":true}}});
+    // callbacks default to enabled, which alone turns parallel calls off; both must be off to test the session guard
+    let parallel = json!({"supports_parallel_tool_calls":true,"sampling":{"enabled":false},"elicitation":{"enabled":false}});
+    let settings = json!({"mcp_tools":true,"mcp_server_settings":{(url.clone()):parallel}});
     crate::settings::ProfileSettings::update(root.path(), settings.as_object().unwrap()).unwrap();
     let settings = crate::settings::ProfileSettings::load(root.path()).unwrap();
     let granted = policy(json!([{"name":"mcp__propose","source":"mcp:profile"}]));
