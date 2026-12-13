@@ -24,6 +24,8 @@ pub(crate) struct Parent {
     /// The parent's host-issued binding. Children share it, so their grants are
     /// the intersection of the child role and the parent policy.
     pub policy: Option<crate::execution_policy::PolicyBinding>,
+    /// The parent admission's grant, under the call that asked for this delegation.
+    pub spend_grant: Option<crate::spend_grant::TurnGrant>,
 }
 
 pub(super) struct Child {
@@ -92,6 +94,10 @@ async fn run(
     ensure!(
         !background || (!parent.unattended && crate::hosted_effects::expires_at_ms().is_none()),
         "Background delegation requires an attended native conversation"
+    );
+    ensure!(
+        !background || crate::spend_grant::unmetered(parent.spend_grant.is_some()),
+        "Background delegation is unavailable under a spending grant: a child may not outlive its admission"
     );
     use ring::rand::{SecureRandom, SystemRandom};
     let mut random = [0; 16];
@@ -330,6 +336,7 @@ mod tests {
             grant: None,
             unattended: false,
             policy: None,
+            spend_grant: None,
         }
     }
 

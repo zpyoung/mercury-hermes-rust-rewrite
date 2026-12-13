@@ -182,6 +182,7 @@ pub async fn serve(
         config.host_key = Some(crate::HostKey::from_stdin()?);
     }
     configure_stock_plugins(&mut config);
+    config.spend_relay = std::env::var(crate::spend_budget::RELAY_ENV).ok();
     config.bind = (host, port).into();
     config.allow_remote = allow_remote;
     config.tls = tls;

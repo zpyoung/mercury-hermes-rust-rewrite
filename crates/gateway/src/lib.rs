@@ -51,6 +51,7 @@ mod plugin_updates;
 mod scheduler;
 mod session_loop;
 mod session_policy;
+mod spend_budget;
 pub use session_policy::{ExecutionPolicyMode, HostKey};
 mod catalog;
 mod drain;
@@ -221,6 +222,12 @@ pub struct GatewayConfig {
     pub execution_policy: ExecutionPolicyMode,
     /// The key the host presents to the control socket. Required mode refuses to start without one.
     pub host_key: Option<HostKey>,
+    /// The spend relay's Messages URL (`QUIRKY_SPEND_RELAY`). A managed build in hard-budget mode
+    /// sends model requests only there, each carrying its admission's grant; other builds ignore it.
+    pub spend_relay: Option<String>,
+    /// Decide the budget as a managed build does, in a standard test build.
+    #[cfg(test)]
+    spend_budget_for_tests: bool,
     #[cfg(any(test, feature = "test-support"))]
     telegram_transport: Option<Arc<dyn hermes_telegram::Transport>>,
     #[cfg(test)]
@@ -243,6 +250,9 @@ impl GatewayConfig {
             messaging_audio: None,
             execution_policy: ExecutionPolicyMode::Optional,
             host_key: None,
+            spend_relay: None,
+            #[cfg(test)]
+            spend_budget_for_tests: false,
             #[cfg(any(test, feature = "test-support"))]
             telegram_transport: None,
             #[cfg(test)]
@@ -530,6 +540,13 @@ impl Gateway {
             // honors one: the bearer token is fresh, held in memory, and given only to the host.
             config.token = format!("{}{}", new_id(), new_id());
         }
+        let budget_managed = hermes_engine::managed::MANAGED;
+        #[cfg(test)]
+        let budget_managed = budget_managed || config.spend_budget_for_tests;
+        let budget = spend_budget::launch(budget_managed, config.spend_relay.as_deref(), &provider_config.base_url)?;
+        if hermes_engine::managed::MANAGED && let Some(relay) = budget.as_ref().and_then(spend_budget::Budget::hard) {
+            hermes_engine::spend_grant::enforce(relay.clone())?;
+        }
         let authority_epoch = owner::advance_authority_epoch(library.root())?;
         let provider = Arc::new(StdMutex::new(provider::ProviderState {
             config: provider_config.clone(),
@@ -543,6 +560,7 @@ impl Gateway {
             execution_policy,
             host_key: config.host_key.take(),
             policies: session_policy::Policies::default(),
+            budget,
             hosted_rooms: config.hosted_rooms,
             profile_id,
             memory: profile_memory::NativeSlot::new(library.clone(), &profile_name, provider.clone()),
@@ -762,6 +780,8 @@ struct Shared {
     execution_policy: ExecutionPolicyMode,
     host_key: Option<HostKey>,
     policies: session_policy::Policies,
+    /// Present only in a managed build; in hard-budget mode it holds each admission's grant.
+    budget: Option<spend_budget::Budget>,
     hosted_rooms: bool,
     profile_id: String,
     profile_name: String,
@@ -1848,9 +1868,12 @@ impl Shared {
             "ping" => Ok(json!({"pong":true})),
             "gateway.ping" => Ok(json!({"ok":true})),
             "runtime.describe" => {
-                let mut result = json!({"instance_id":self.instance_id,"profile_id":self.profile_id,"authority_epoch":self.authority_epoch,"capabilities":RUNTIME_CAPABILITIES,"skin":{}});
+                let mut result = json!({"instance_id":self.instance_id,"profile_id":self.profile_id,"authority_epoch":self.authority_epoch,"capabilities":self.runtime_capabilities(),"skin":{}});
                 result["authorization"] = self.policy_description();
                 result["mcp_session_binding"] = hermes_engine::mcp_session::description();
+                if let Some(budget) = &self.budget {
+                    result["budget"] = budget.description();
+                }
                 result["hosted_room_execution"] = json!(self.can_execute_hosted_rooms(peer).await);
                 if !peer.scoped() {
                     result["session_create"] = json!({"sources":["cli","tui","gui","acp","tool","oneshot"],"parameters":["request_id","source","cwd","model","provider","title","cols"]});
@@ -3351,8 +3374,11 @@ impl Shared {
         }
         // Revocation and invalidation reach queued turns here, before any provider request.
         let turn_policy = self.turn_policy(&id);
+        // A restart forgets grants, so a recovered or still-queued admission runs no model request.
+        let spend_grant = self.budget.as_ref().map_or(Ok(None), |budget| budget.turn_grant(&id, &admission.id));
         let mut controls = hermes_engine::TurnControls {
             execution_policy: turn_policy.clone().ok().flatten(),
+            spend_grant: spend_grant.clone().ok().flatten(),
             restricted,
             unattended: admission.unattended,
             corrections: lock(&session.view).corrections.as_ref().map(|(_, receiver)| receiver.clone()),
@@ -3433,6 +3459,10 @@ impl Shared {
         }
         let preparation = match &turn_policy {
             Err(reason) => Err(anyhow::anyhow!("The session execution policy refused this turn ({reason})")),
+            Ok(_) => preparation,
+        };
+        let preparation = match &spend_grant {
+            Err(reason) => Err(anyhow::anyhow!("{reason}: this admission has no spending grant from the host")),
             Ok(_) => preparation,
         };
         let prior = engine.history().clone();

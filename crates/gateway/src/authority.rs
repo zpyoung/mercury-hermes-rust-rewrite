@@ -568,7 +568,12 @@ struct LegacyEntry {
 
 enum AdmissionOrigin {
     Loop(LoopOccurrence),
-    Chat { login: Option<auth::mercury::VerifiedLogin>, expected_route_generation: Option<u64>, actor: EffectActor },
+    Chat {
+        login: Option<auth::mercury::VerifiedLogin>,
+        expected_route_generation: Option<u64>,
+        actor: EffectActor,
+        spend_grant: Option<hermes_engine::spend_grant::SpendGrant>,
+    },
     Member {
         actor: teams::MemberTurn,
         login: auth::mercury::VerifiedLogin,
@@ -581,6 +586,13 @@ enum AdmissionOrigin {
 }
 
 impl AdmissionOrigin {
+    fn spend_grant(&self) -> Option<&hermes_engine::spend_grant::SpendGrant> {
+        match self {
+            Self::Chat { spend_grant, .. } => spend_grant.as_ref(),
+            _ => None,
+        }
+    }
+
     /// The actor this admission belongs to. A producer class is never an operator:
     /// only an operator may settle its approvals or publish on its behalf.
     fn actor(&self) -> EffectActor {
@@ -704,6 +716,7 @@ impl Shared {
                 "display_kind",
             ],
         )?;
+        let spend_grant = self.submitted_grant(params, peer)?;
         let text = required_string(params, "text")?.trim().to_owned();
         let expected_route_generation = params.get("expected_route_generation").map(|value| {
             value.as_u64().filter(|generation| *generation > 0)
@@ -789,7 +802,7 @@ impl Shared {
             let actor = peer.map(Peer::effect_actor).unwrap_or_else(|| EffectActor::operator(
                 login.as_ref().map(|login| EffectActor::account(login.identity())),
             ));
-            AdmissionOrigin::Chat { login, expected_route_generation, actor }
+            AdmissionOrigin::Chat { login, expected_route_generation, actor, spend_grant }
         };
         let input = member.zip(input.as_deref()).map_or(input.clone(), |(actor, id)| {
             Some(format!("teams:{}:{id}", actor.member()))
@@ -1135,9 +1148,16 @@ impl Shared {
                         "Submission identity was reused with a different payload",
                     ));
                 }
+                if let Some(budget) = &self.budget {
+                    budget.check_retry(&existing.id, origin.spend_grant())?;
+                }
                 return Ok(self.admission_value(existing, &sid));
             }
             self.require_admission()?;
+            if matches!(origin, AdmissionOrigin::Chat { .. } | AdmissionOrigin::Member { .. }) {
+                let group = summary.bot.as_deref().is_some_and(|bot| bot.starts_with("group:"));
+                self.admit_under_budget(origin.spend_grant(), group)?;
+            }
             if let Some(fence) = &fence {
                 if fence.instance != self.instance_id {
                     return Err(RpcError::fenced("owner_changed", "The gateway restarted; reconnect before sending", &view));
@@ -1216,6 +1236,9 @@ impl Shared {
                 candidate.group = Some(GroupMember { round: candidate.id.clone(), name: name.clone(), display: display.clone(), title: summary.title.clone(), first: true });
             }
             next.receipts.push_back(candidate.clone());
+            if let (Some(budget), Some(grant)) = (&self.budget, origin.spend_grant()) {
+                budget.bind(&candidate.id, grant.clone());
+            }
             for (name, display) in members.into_iter().skip(1) {
                 let mut child = candidate.clone();
                 child.id = new_id();

@@ -57,6 +57,10 @@ hermes-gateway gateway run --port 0 --data-dir <profile> --host-key-stdin --pare
 
 The wire contract and its conformance vectors are in [the gateway README](../crates/gateway/README.md) and [`execution-policy-v1.json`](../crates/gateway/tests/fixtures/execution-policy-v1.json).
 
+### Hard spending budgets
+
+A managed gateway can bound every model request with the host's spending limits. Quirky sets `HERMES_RUST_BASE_URL` to its loopback Messages relay, `HERMES_RUST_API_KEY` to the route token the relay accepts, and `QUIRKY_SPEND_RELAY` to the same URL as the base. The gateway then reports `"budget":{"contract":"quirky-spend-grant-v1","mode":"hard",...}` in `runtime.describe`, takes a `spend_grant` on each `prompt.submit` from the host, and sends model requests only to the relay, each carrying its admission's grant. A set `QUIRKY_SPEND_RELAY` that isn't a loopback HTTP Messages URL equal to the base stops startup. Without it the budget is `off` and the gateway runs as before, which is how the packaged smoke runs. The contract, its refusals and its headers are in [the gateway README](../crates/gateway/README.md#hard-spending-budgets), and [`quirky-spend-grant-v1.json`](../crates/gateway/tests/fixtures/quirky-spend-grant-v1.json) is the fixture both sides test against.
+
 ## Build the unsigned artifact
 
 On an Apple Silicon Mac with the Xcode command line tools, `jq` and `rustup`, from a clean checkout:
@@ -101,14 +105,14 @@ Signing runs only in Quirky's trusted CI, which holds the Developer ID and notar
 
 ## What CI runs
 
-The [Quirky managed build](../.github/workflows/quirky-managed.yml) workflow runs on pushes to `avatar-bots-mercury` and `mercury/996-*` branches, and on demand. Each job runs on macOS 15:
+The [Quirky managed build](../.github/workflows/quirky-managed.yml) workflow runs on pushes to `avatar-bots-mercury`, `mercury/996-*` and `mercury/1006-*` branches, and on demand. Each job runs on macOS 15:
 
-- `managed-tests` runs the gate tests with `--features quirky-managed`.
+- `managed-tests` runs the gate tests with `--features quirky-managed`, then launches the managed gateway in hard-budget and `off` modes against a relay fixture (`--test spend_grant`).
 - `standard-tests` runs the same gates in the standard build, which must refuse nothing, with the pinned CPython and a built `hermes-python-host` as upstream Build provisions them, so the Python cron and memory tests prove the stock routes still work. Only this job has Python.
 - Two `build` replicas build and package from different checkout paths on separate runners.
 - `verify` fails unless the two archives are byte-identical. It runs `verify-archive.sh`, [`check-divergences.sh`](../packaging/quirky/check-divergences.sh) and [`negative-tests.sh`](../packaging/quirky/negative-tests.sh), which damages good packages in 28 ways and fails unless each verifier refuses each one with the expected reason.
 - `smoke` unpacks the verified archive, with no build tools used, and runs [the packaged smoke](../scripts/quirky-managed-smoke/smoke.mjs). Its clean round runs chat, memory, skill and MCP turns in a sandbox that hides Python, developer tools, Homebrew, `/usr/local`, `/Applications`, `/Users` and the network. Its sentinel round repeats them on a hostile profile with sentinel Python programs planted everywhere the standard build looks, then waits past the plugin update window. Every round runs under a system-wide `fs_usage` exec trace, started through a root-owned copy of [exec-trace.sh](../scripts/quirky-managed-smoke/exec-trace.sh) that signals only the tracer it started and fails the round when the tracer has to be killed; the job first runs that wrapper's tests. A round fails on any sentinel launch, traced Python launch attempt, catalog refresh or Python process. A control round first proves the sandbox refuses a direct `python3` launch and the trace still sees it. Dispatch the workflow with `smoke_artifact_run` set to an earlier run's id to rerun only the smoke against that run's verified artifact; a rerun never becomes a rollback target.
-- `retain` downloads the newest earlier `quirky-managed-qualified` artifact, verifies it and its smoke results with [`check-rollback.sh`](../packaging/quirky/check-rollback.sh), and uploads this run's package as the new rollback target for 90 days. It runs only on `avatar-bots-mercury` and `main`: a build of any other branch still uploads its verified `quirky-managed-unsigned` artifact for tests but never joins the rollback pool.
+- `retain` finds the newest earlier `quirky-managed-qualified` artifact that a successful run of this workflow built from a commit in the history of `avatar-bots-mercury` or `main`, and verifies it and its smoke results with [`check-rollback.sh`](../packaging/quirky/check-rollback.sh). Artifacts from other runs or from unmerged commits are skipped, and the chosen one's manifest must name the commit its run built. The check fails rather than start a new chain when a GitHub answer it needs is missing, or when the last target from reviewed history has expired. Only a run on `avatar-bots-mercury` or `main` then uploads its own package as the new rollback target for 90 days. A development branch runs the same tests, smoke and check but never enters the rollback pool.
 
 ## Related docs
 
