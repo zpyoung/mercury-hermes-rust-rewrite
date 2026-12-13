@@ -33,8 +33,10 @@ jobs:
             cargo --version
             sw_vers
           } | tee -a "$GITHUB_STEP_SUMMARY"
-      - name: Engine policy, delegation and pinned-tool unit tests
-        run: cargo test --locked -p hermes-engine --lib --no-fail-fast -- execution_policy subagents pinned_tool
+      - name: Engine policy, offered-tool, MCP, delegation and pinned-tool tests
+        run: |
+          cargo test --locked -p hermes-engine --lib --no-fail-fast -- execution_policy offered_tools streamable_http subagents pinned_tool
+          cargo test --locked -p hermes-engine --test execution_policy --no-fail-fast
       - name: Gateway execution policy integration tests
         run: cargo test --locked -p hermes-gateway --test session_policy --no-fail-fast -- --nocapture
       # The policy steps above ran with no Python. The upstream core suite covers Python cron
