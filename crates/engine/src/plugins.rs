@@ -24,6 +24,14 @@ pub mod updates;
 mod desktop;
 #[cfg(test)]
 mod provenance_tests;
+#[cfg(test)]
+mod bridge_source_tests;
+#[cfg(all(test, unix))]
+mod python_fixtures;
+#[cfg(all(test, unix, not(feature = "quirky-managed")))]
+mod python_discovery_tests;
+#[cfg(all(test, unix, feature = "quirky-managed"))]
+mod managed_bridge_tests;
 pub use provenance::{
     DependencyApproval, PluginPolicy, PluginProvenance, PluginSource, ProvenanceState,
     ProvenanceStatus, Revocation, provenance_status, write_policy,
@@ -331,6 +339,7 @@ fn check_update_source(list: &[Installed], name: &str, pin: &PluginSource, expec
 }
 
 fn install_python_dependencies(target: &Path, requirements: &[String]) -> Result<()> {
+    crate::managed::refuse(crate::managed::MANAGED, crate::managed::Capability::PythonPlugins)?;
     let host = python_host().context("This plugin needs Python packages, and this build of Hermes has no Python runtime")?;
     let output = Command::new(host)
         .arg("install")
@@ -369,6 +378,7 @@ fn install_checkout(
     let data = root.join("plugin-data").join(&entry.name);
     fs::create_dir_all(&data)?;
     let staged = if package.servers.contains_key("python") {
+        crate::managed::refuse(crate::managed::MANAGED, crate::managed::Capability::PythonPlugins)?;
         ensure!(
             python_host().is_some() || python_hermes().is_some(),
             "This build has no Python runtime for Hermes plugins"
@@ -975,13 +985,19 @@ fn copy_tree(from: &Path, to: &Path) -> Result<()> {
 #[derive(Debug)]
 enum Server { Http { url: String, headers: Vec<(String, String)> }, Stdio { command: String, args: Vec<String>, env: Vec<(String, String)>, cwd: Option<String> }, Python }
 
-const BRIDGE: &str = include_str!("../assets/python_plugin_bridge.py");
+#[cfg(not(feature = "quirky-managed"))]
+const BRIDGE: Option<&str> = Some(include_str!("../assets/python_plugin_bridge.py"));
+#[cfg(feature = "quirky-managed")]
+const BRIDGE: Option<&str> = None;
 
 /// hermes-python-host, next to the running executable (Hermes.app/Contents/MacOS, the Linux
 /// bin directory, the Windows install folder); for tests, the profile directory above the
 /// test binary (target/debug/deps/, or target/debug/build/<crate>/<hash>/out/). An explicit
 /// `HERMES_PYTHON_HOST` wins, so a test copy can point at the workspace's built host.
 pub fn python_host() -> Option<PathBuf> {
+    if crate::managed::MANAGED {
+        return None;
+    }
     if let Some(configured) = std::env::var_os("HERMES_PYTHON_HOST") {
         let configured = PathBuf::from(configured);
         if configured.is_file() {
@@ -998,6 +1014,9 @@ pub fn python_host() -> Option<PathBuf> {
 /// launcher on PATH names both (`exec <python> -I -c '... sys.path.insert(0, <root>)'`),
 /// possibly behind one `exec <launcher> "$@"` hop.
 pub fn python_hermes() -> Option<(PathBuf, PathBuf)> {
+    if crate::managed::MANAGED {
+        return None;
+    }
     let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from);
     let mut candidates: Vec<PathBuf> = std::env::var_os("PATH").map(|p| std::env::split_paths(&p).map(|d| d.join("hermes")).collect()).unwrap_or_default();
     if let Some(home) = &home { candidates.push(home.join(".local/bin/hermes")); }
@@ -1303,12 +1322,21 @@ fn bridge_env(plugin_root: &Path, data: &Path, config_env: &[(String, String)], 
     env
 }
 
-/// The installed-agent compatibility path serves legacy tools.
+/// Writes the bridge source into the plugin's data directory unless it is already there unchanged.
+fn write_bridge_source(data: &Path, source: &str) -> Result<PathBuf> {
+    let bridge = data.join("python_plugin_bridge.py");
+    if fs::read_to_string(&bridge).ok().as_deref() != Some(source) { fs::create_dir_all(data)?; fs::write(&bridge, source)?; }
+    Ok(bridge)
+}
+
+/// The installed-agent compatibility path serves legacy tools. A managed build refuses it before
+/// looking for an agent, and carries no bridge source to write.
 async fn connect_python_bridge(plugin_root: &Path, data: &Path, packages: &Path, config_env: &[(String, String)], profile: (&Path, &str), prefix: &str, admission: PluginAdmission) -> Result<Mcp> {
+    crate::managed::refuse(crate::managed::MANAGED, crate::managed::Capability::PythonHostDiscovery)?;
     let env = bridge_env(plugin_root, data, config_env, profile);
     let (python, agent) = python_hermes().context("The installed Hermes agent is unavailable")?;
-    let bridge = data.join("python_plugin_bridge.py");
-    if fs::read_to_string(&bridge).ok().as_deref() != Some(BRIDGE) { fs::create_dir_all(data)?; fs::write(&bridge, BRIDGE)?; }
+    let source = BRIDGE.context("This build carries no Python plugin bridge")?;
+    let bridge = write_bridge_source(data, source)?;
     let args = vec!["-I".to_owned(), "-B".to_owned(), bridge.to_string_lossy().into_owned(), agent.to_string_lossy().into_owned(), plugin_root.to_string_lossy().into_owned(), packages.to_string_lossy().into_owned()];
     Mcp::connect_installed_stdio(Stdio { command: python.to_string_lossy().into_owned(), args, env, cwd: plugin_root.to_path_buf() }, prefix, admission).await
         .context("Installed Hermes agent tool bridge failed")

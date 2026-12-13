@@ -58,6 +58,7 @@ fn command(path: &Path) -> Result<Vec<OsString>> {
     let extension = path.extension().and_then(|part| part.to_str()).unwrap_or_default().to_ascii_lowercase();
     Ok(match extension.as_str() {
         "py" => {
+            crate::managed::refuse(crate::managed::MANAGED, crate::managed::Capability::PythonCronScripts)?;
             let host = crate::plugins::python_host().context("This build has no Python to run the script with")?;
             vec![host.into(), "run".into(), path.into()]
         }
@@ -135,6 +136,7 @@ fn finished_output(mut bytes: Vec<u8>) -> String {
 pub(super) async fn run(profile: &Path, script: &str, workdir: Option<&Path>, timeout: Duration, cancelled: impl Fn() -> bool) -> Result<Output> {
     let path = resolve(profile, script)?;
     let argv = command(&path)?;
+    crate::managed::check_program(crate::managed::MANAGED, &argv[0], &argv[1..])?;
     let directory = workdir.map_or_else(|| path.parent().expect("a script has a folder").to_owned(), Path::to_owned);
     let mut command = CommandWrap::with_new(&argv[0], |command| {
         command.args(&argv[1..]).current_dir(directory).env("HERMES_HOME", profile)
@@ -417,6 +419,17 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(10));
     }
 
+    #[cfg(feature = "quirky-managed")]
+    #[tokio::test]
+    async fn managed_build_refuses_python_scripts_before_starting_anything() {
+        let dir = profile("p.py", "print('ran')\n");
+        let error = run(dir.path(), "p.py", None, TIMEOUT, || false).await.unwrap_err();
+        assert_eq!(crate::managed::unsupported(&error), Some(crate::managed::Capability::PythonCronScripts));
+        fs::write(dir.path().join("scripts/s.sh"), "echo shell still runs").unwrap();
+        assert_eq!(run(dir.path(), "s.sh", None, TIMEOUT, || false).await.unwrap().text, "shell still runs");
+    }
+
+    #[cfg(not(feature = "quirky-managed"))]
     #[tokio::test]
     async fn python_scripts_run_in_the_built_in_python() {
         let dir = profile("p.py", "import sys\nif __name__ == '__main__':\n    print(sys.version_info[0], __file__.endswith('p.py'))\n");

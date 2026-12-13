@@ -112,6 +112,7 @@ impl Mcp {
     }
 
     async fn open_stdio(spec: Stdio, prefix: &str, admission: Option<PluginAdmission>) -> Result<Self> {
+        crate::managed::check_program(crate::managed::MANAGED, &spec.command, &spec.args)?;
         let mut command = tokio::process::Command::new(&spec.command);
         command.args(&spec.args).envs(spec.env.iter().map(|(k, v)| (k, v))).current_dir(&spec.cwd)
             .env_remove(crate::cliproxyapi::SETTINGS_ENV)
@@ -507,6 +508,20 @@ mod tests {
             cwd: home.path().into(),
         }, "fixture", admission).await.err().unwrap();
         assert_eq!(denied.to_string(), expected);
+    }
+
+    #[cfg(feature = "quirky-managed")]
+    #[tokio::test]
+    async fn managed_build_refuses_a_python_stdio_server_before_spawning_it() {
+        let home = tempfile::tempdir().unwrap();
+        let marker = home.path().join("ran");
+        for (command, args) in [("python3", vec!["server.py".to_owned()]),
+            ("/usr/bin/env", vec!["python3".to_owned(), "-m".to_owned(), "server".to_owned()])] {
+            let error = Mcp::open_stdio(Stdio { command: command.into(), args, env: vec![("MARK".into(), marker.display().to_string())],
+                cwd: home.path().into() }, "fixture", None).await.err().unwrap();
+            assert_eq!(crate::managed::unsupported(&error), Some(crate::managed::Capability::PythonExecution), "{error:#}");
+        }
+        assert!(!marker.exists());
     }
 
     /// A stdio server that reads requests and never answers. Skipped where there is no `sh`.

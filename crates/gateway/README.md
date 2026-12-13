@@ -234,7 +234,7 @@ A host that owns the profile can bind a policy to one native session that lists 
 
 ### Required mode
 
-Start `hermes-gateway --require-execution-policy --host-key-stdin`, `gateway host --require-execution-policy --host-key-stdin`, or set `HERMES_GATEWAY_EXECUTION_POLICY=required` with a host key. Embedded gateways call `GatewayConfig::require_execution_policy(host_key)`. The environment can raise the mode but never lower it, any value other than `required` or `optional` stops startup, and required mode won't start without a host key.
+Start `hermes-gateway --require-execution-policy --host-key-stdin`, `gateway host --require-execution-policy --host-key-stdin`, or set `HERMES_GATEWAY_EXECUTION_POLICY=required` with a host key. Embedded gateways call `GatewayConfig::require_execution_policy(host_key)`. A `quirky-managed` build is always in required mode, on every launch path and whatever it was configured with ([managed build](../../docs/quirky-managed-build.md#launching-it)). The environment can raise the mode but never lower it, any value other than `required` or `optional` stops startup, and required mode won't start without a host key.
 
 The host key is the first line of standard input: 32 to 512 visible ASCII characters, never written to disk or the environment. A process the model starts runs as the same OS user and can reach `<profile>/gateway.sock`, so in required mode the control socket hands out nothing that grants authority (`session-ticket`, scoped, peer and hosted-room tickets, `rust.local-token`, `rust.configure-provider`) and won't stop or drain the owner (`rust.stop`, `rust.drain`) unless the request carries `host_key`. Without it the reply is the error `host_key_required` and nothing changes: the owner keeps running and admitting work. `identify`, `resolve-profile` and the read-only `rust.readiness` snapshot stay open, because bind-failure diagnostics use them to name the profile holding an address. `gateway drain` and `gateway status` take `--host-key-stdin`. A same-user process can still end the owner with a signal; that is outside what a socket can prevent.
 
@@ -521,6 +521,8 @@ Choose a provider in Desktop under **Settings → Memory & Context**, or set `me
 | `notes` | Use Hermes' existing `MEMORY.md`, `USER.md`, and `memory` tool. The agent and user note controls apply independently. |
 | `external` | Expose the designated external provider's MCP tools to the agent. Configure the HTTP MCP endpoint under **Capabilities → Connectors**, select **Use as external memory provider**, and enable memory and MCP tools. The provider defines its tools and storage behavior. |
 | `off` | Disable native capture, memory tools, Markdown note injection, and the designated external memory connector. Other configured tools keep their own settings. |
+
+A [Quirky managed build](../../docs/quirky-managed-build.md) (`--features quirky-managed`) refuses `plugin:<id>` providers with `unsupported_capability` and reports them as `unsupported` in `memory.providers`.
 
 Gateway and Desktop include the Reliquary stock plugin by default. Desktop lists it under **Capabilities → Plugins**. To build without it, pass `--no-default-features` to `cargo build -p hermes-gateway` or `cargo build -p hermes-desktop`. An explicit `reliquary` selection reports that the provider is unavailable in those builds. Reliquary's MPL-2.0 license and corresponding source links are recorded in [`RELIQUARY-NOTICE`](../../RELIQUARY-NOTICE) and packaged with official releases.
 

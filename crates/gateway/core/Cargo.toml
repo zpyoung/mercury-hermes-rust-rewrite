@@ -12,6 +12,8 @@ warlock = ["hermes-engine/warlock"]
 default = []
 test-support = ["hermes-reliquary-plugin?/test-support"]
 voice-codec = ["dep:ogg", "dep:opus2"]
+# Quirky's headless runtime: refuses Python routes and the plugin catalog (hermes-engine/src/managed.rs).
+quirky-managed = ["hermes-engine/quirky-managed"]
 reliquary = ["dep:hermes-reliquary-plugin", "hermes-reliquary-plugin/native", "dep:zeroize"]
 
 [dependencies]

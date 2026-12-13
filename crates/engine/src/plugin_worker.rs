@@ -117,6 +117,7 @@ fn stuck(pending: &mut BTreeMap<u64, Pending>, now: Instant) -> bool {
 
 impl Worker {
     pub(crate) fn start(spec: Stdio, root: PathBuf, config: Option<ProviderRoute>, admission: Option<WorkerAdmission>) -> Result<Self> {
+        crate::managed::check_program(crate::managed::MANAGED, &spec.command, &spec.args)?;
         if let Some(admission) = &admission {
             admission.check()?;
         }

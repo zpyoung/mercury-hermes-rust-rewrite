@@ -7,6 +7,8 @@ publish = false
 [features]
 warlock = ["dep:hermes-warlock-tools"]
 embedded-herdr = ["dep:herdr-core"]
+# Quirky's headless runtime: no Python routes and no plugin catalog (see src/managed.rs).
+quirky-managed = []
 
 [dependencies]
 hermes-warlock-tools = { path = "../support/warlock", optional = true }

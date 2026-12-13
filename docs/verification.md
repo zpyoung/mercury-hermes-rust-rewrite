@@ -23,6 +23,7 @@ The [maintainer map](maintainer-map.md) routes everyday changes. This map record
 | Stock messaging and shared transport rules | [Adapter contract](../crates/gateway/ADAPTER_CONTRACT.md) | [Core conformance](../crates/gateway/src/messaging/conformance.rs) and per-adapter fixtures |
 | Catalog, profile data, migrations and backups | [Storage guide](../crates/library/README.md) and [backup route](local-runtime.md#configuration-and-data) | [Library tests](../crates/library/src/tests.rs), [backup tests](../crates/library/src/native_backup.rs) and [writer tests](../crates/engine/src/history.rs) |
 | Embedded plugins and memory integration | [Python host protocol](../crates/python-host/README.md) and [profile memory](../crates/gateway/README.md#profile-memory-provider) | [Host tests](../crates/python-host/tests/plugin.rs) and [memory verification commands](../crates/gateway/README.md#verification) |
+| Quirky managed build: Python and plugin-catalog refusals, artifact, notices and smoke | [Managed build](quirky-managed-build.md) and [gates](../crates/engine/src/managed.rs) | [Gate tests](../crates/engine/src/managed.rs), [hostile profile test](../crates/gateway/src/managed_build_tests.rs) and the [Quirky managed build workflow](../.github/workflows/quirky-managed.yml) |
 | Build, release, and standards | [Development](development.md) and [Pitlord operations](../tools/pitlord/README.md) | [Build workflow](../.github/workflows/build.yml) and [Standards workflow](../.github/workflows/standards.yml) |
 
 ## Durable behavior

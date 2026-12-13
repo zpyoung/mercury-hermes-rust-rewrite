@@ -180,6 +180,11 @@ impl PythonSource {
     }
 }
 
+/// Why a managed build offers no plugin memory provider.
+fn managed_memory_refusal() -> String {
+    hermes_engine::managed::Unsupported(hermes_engine::managed::Capability::PythonMemory).to_string()
+}
+
 impl Shared {
     pub(super) async fn python_memory_providers(&self, peer: &Peer) -> RpcResult {
         if !peer.local_native {
@@ -229,6 +234,12 @@ impl Shared {
             if plugin.provider.is_none() && id != selected {
                 continue;
             }
+            if hermes_engine::managed::MANAGED {
+                let label = plugin.provider.unwrap_or(plugin.title);
+                providers.push(json!({"id":id,"label":label,"status":"unsupported",
+                    "reason":managed_memory_refusal()}));
+                continue;
+            }
             let failed = failure
                 .as_ref()
                 .filter(|(pin, _)| id == selected && Some(pin) == configured.as_ref());
@@ -261,8 +272,12 @@ impl Shared {
                 .iter()
                 .any(|row| row["id"].as_str() == Some(selected.as_str()))
         {
-            providers.push(json!({"id":selected,"label":id,"status":"unavailable",
-                "reason":"Plugin is not installed or enabled"}));
+            providers.push(if hermes_engine::managed::MANAGED {
+                json!({"id":selected,"label":id,"status":"unsupported","reason":managed_memory_refusal()})
+            } else {
+                json!({"id":selected,"label":id,"status":"unavailable",
+                    "reason":"Plugin is not installed or enabled"})
+            });
         }
         let effective = match settings.memory_provider.resolve(native_available) {
             MemoryProvider::Plugin(_) if !selected_ready => None,
@@ -289,6 +304,9 @@ impl Shared {
         let id = required_string(params, "provider")?;
         let choice =
             MemoryProvider::from_id(id).map_err(|error| RpcError::invalid(error.to_string()))?;
+        if matches!(choice, MemoryProvider::Plugin(_)) && hermes_engine::managed::MANAGED {
+            return Err(RpcError::capability(hermes_engine::managed::Capability::PythonMemory));
+        }
         if let MemoryProvider::Plugin(id) = &choice
             && !self
                 .plugins
@@ -346,6 +364,10 @@ impl Shared {
 
     pub(super) fn python_selection_at_admission(&self) -> Option<PythonSelection> {
         let selection = self.configured_python()?;
+        if hermes_engine::managed::MANAGED {
+            *lock(&self.python_memory.provider_failure) = Some((selection, managed_memory_refusal()));
+            return None;
+        }
         // A prompt receipt must not wait for Python worker startup. The
         // configured ID is pinned here, and preparation verifies its handle.
         hermes_engine::plugins::installed(self.library.root())

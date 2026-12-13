@@ -15,6 +15,8 @@ harness = false
 warlock = ["hermes-gateway-core/warlock"]
 default = ["reliquary"]
 reliquary = ["hermes-gateway-core/reliquary", "dep:hermes-reliquary-plugin"]
+# The artifact Quirky ships: build with `--features quirky-managed` (see docs/quirky-managed-build.md).
+quirky-managed = ["hermes-gateway-core/quirky-managed"]
 
 [dependencies]
 anyhow.workspace = true

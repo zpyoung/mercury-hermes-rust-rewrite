@@ -1,0 +1,234 @@
+name: Quirky managed build
+# Builds, verifies and smoke-tests the unsigned headless gateway Quirky ships
+# (docs/quirky-managed-build.md). Signing and notarization run only in Quirky's trusted CI.
+# Push events only: a pull request's head commit reports this run, so it is not repeated.
+on:
+  push:
+    branches: ['mercury/996-*', avatar-bots-mercury]
+  workflow_dispatch:
+    inputs:
+      smoke_artifact_run:
+        description: Rerun only the packaged smoke against the verified unsigned artifact of this earlier run
+        required: false
+        default: ''
+permissions:
+  contents: read
+concurrency:
+  group: quirky-managed-${{ github.ref }}-${{ inputs.smoke_artifact_run || 'full' }}
+  cancel-in-progress: true
+env:
+  BUILD_SHA: ${{ github.sha }}
+jobs:
+  managed-tests:
+    name: Managed gate tests
+    if: ${{ !inputs.smoke_artifact_run }}
+    runs-on: macos-15
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
+        with:
+          ref: ${{ env.BUILD_SHA }}
+          persist-credentials: false
+      - name: Install the pinned toolchain
+        run: rustup toolchain install "$(cat packaging/quirky/rust-toolchain)" --profile minimal --no-self-update
+      - name: Engine gates, managed build
+        run: |
+          tc=$(cat packaging/quirky/rust-toolchain)
+          cargo "+$tc" test --locked -p hermes-engine --features quirky-managed --lib --no-fail-fast -- \
+            managed:: cron::script::tests::managed_build mcp::tests::managed_build plugins::managed_bridge_tests \
+            plugins::python_fixtures plugins::bridge_source_tests
+      - name: Gateway gates, managed build
+        run: |
+          tc=$(cat packaging/quirky/rust-toolchain)
+          cargo "+$tc" test --locked -p hermes-gateway-core --features quirky-managed --lib --no-fail-fast -- \
+            managed_build plugin_updates build_info_tests methods::tests::only_a_managed_build session_policy::tests
+
+  standard-tests:
+    name: Standard build keeps upstream Python behavior
+    if: ${{ !inputs.smoke_artifact_run }}
+    runs-on: macos-15
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
+        with:
+          ref: ${{ env.BUILD_SHA }}
+          persist-credentials: false
+      - name: Install the pinned toolchain
+        run: rustup toolchain install "$(cat packaging/quirky/rust-toolchain)" --profile minimal --no-self-update
+      # As upstream Build does: the pinned CPython and the host the engine tests spawn. Only this
+      # job has them; the managed jobs and the packaged smoke never do.
+      - run: scripts/python-runtime.sh >> "$GITHUB_ENV"
+      - name: Build hermes-python-host
+        run: cargo "+$(cat packaging/quirky/rust-toolchain)" build --locked -p hermes-python-host
+      - name: Same gates and the Python routes they leave alone, standard build
+        env:
+          HERMES_PYTHON_HOST: ${{ github.workspace }}/target/debug/hermes-python-host
+        run: |
+          tc=$(cat packaging/quirky/rust-toolchain)
+          cargo "+$tc" test --locked -p hermes-engine --lib --no-fail-fast -- managed:: cron::script::tests \
+            plugins::python_fixtures plugins::bridge_source_tests plugins::python_discovery_tests
+          cargo "+$tc" test --locked -p hermes-gateway-core --lib --no-fail-fast -- \
+            plugin_updates build_info_tests methods::tests::only_a_managed_build python_memory::tests session_policy::tests
+
+  build:
+    name: Build replica ${{ matrix.replica }}
+    if: ${{ !inputs.smoke_artifact_run }}
+    runs-on: macos-15
+    timeout-minutes: 90
+    strategy:
+      matrix:
+        # Two runners, two checkout paths: the archives must still be byte-identical.
+        include:
+          - replica: a
+            path: mercury
+          - replica: b
+            path: elsewhere/checkout
+    steps:
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
+        with:
+          ref: ${{ env.BUILD_SHA }}
+          path: ${{ matrix.path }}
+          persist-credentials: false
+      - name: Build the unsigned managed gateway
+        working-directory: ${{ matrix.path }}
+        run: |
+          packaging/quirky/build-macos-arm64.sh "$RUNNER_TEMP/build"
+          packaging/quirky/package.sh "$RUNNER_TEMP/build" "$RUNNER_TEMP/dist"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: quirky-managed-replica-${{ matrix.replica }}
+          path: ${{ runner.temp }}/dist/
+          retention-days: 7
+          if-no-files-found: error
+
+  verify:
+    name: Reproducibility, manifest, notices and signature refusals
+    needs: build
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
+        with:
+          ref: ${{ env.BUILD_SHA }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: quirky-managed-replica-*
+          path: ${{ runner.temp }}/replicas
+      - name: Compare the two replicas
+        run: |
+          a="$RUNNER_TEMP/replicas/quirky-managed-replica-a"
+          b="$RUNNER_TEMP/replicas/quirky-managed-replica-b"
+          (cd "$a" && shasum -a 256 *) > "$RUNNER_TEMP/a.sha"
+          (cd "$b" && shasum -a 256 *) > "$RUNNER_TEMP/b.sha"
+          cat "$RUNNER_TEMP/a.sha"
+          if ! diff "$RUNNER_TEMP/a.sha" "$RUNNER_TEMP/b.sha"; then
+            echo "::error::the two replicas differ; the build is not reproducible"
+            exit 1
+          fi
+          mkdir -p "$RUNNER_TEMP/dist"
+          cp "$a"/* "$RUNNER_TEMP/dist/"
+      - name: Verify the archive against its manifest
+        run: |
+          archive=$(ls "$RUNNER_TEMP"/dist/*.tar.gz)
+          packaging/quirky/verify-archive.sh "$archive" "$archive.manifest.json" "$BUILD_SHA"
+          jq '{fork, upstream, rust, features, binary, archive, runtimeAuthorization, eligibleForSigning, unsupportedCapabilities, nativeLibraries}' "$archive.manifest.json"
+      - name: Every downstream change is recorded
+        run: packaging/quirky/check-divergences.sh "$BUILD_SHA"
+      - name: Damaged packages and bad signatures are refused
+        run: |
+          archive=$(ls "$RUNNER_TEMP"/dist/*.tar.gz)
+          packaging/quirky/negative-tests.sh "$archive" "$archive.manifest.json" "$RUNNER_TEMP/dist/negative-tests.jsonl"
+      - name: Record reproducibility
+        run: |
+          jq -n --rawfile sums "$RUNNER_TEMP/a.sha" --arg sha "$BUILD_SHA" \
+            '{fork_sha: $sha, replicas: ["a", "b"], identical: true, sha256: ($sums | split("\n") | map(select(length > 0) | split("  ") | {(.[1]): .[0]}) | add)}' \
+            > "$RUNNER_TEMP/dist/reproducibility.json"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: quirky-managed-unsigned
+          path: ${{ runner.temp }}/dist/
+          retention-days: 30
+          if-no-files-found: error
+
+  smoke:
+    name: Packaged smoke, clean and with sentinel Python
+    needs: verify
+    if: ${{ !cancelled() && (needs.verify.result == 'success' || inputs.smoke_artifact_run) }}
+    runs-on: macos-15
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      # Only the verifier and the smoke driver come from the checkout; nothing is compiled here.
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
+        with:
+          ref: ${{ env.BUILD_SHA }}
+          persist-credentials: false
+          sparse-checkout: |
+            packaging/quirky
+            scripts/quirky-managed-smoke
+            crates/gateway/tests/fixtures
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: quirky-managed-unsigned
+          path: ${{ runner.temp }}/dist
+          run-id: ${{ inputs.smoke_artifact_run || github.run_id }}
+          github-token: ${{ github.token }}
+      - name: Unpack after verifying
+        env:
+          # A rerun checks the earlier artifact against the commit its own manifest names.
+          EXPECTED_SHA: ${{ !inputs.smoke_artifact_run && env.BUILD_SHA || '' }}
+        run: |
+          archive=$(ls "$RUNNER_TEMP"/dist/*.tar.gz)
+          packaging/quirky/verify-archive.sh "$archive" "$archive.manifest.json" "$EXPECTED_SHA" "$RUNNER_TEMP/app"
+      - name: Test the exec-trace wrapper
+        env:
+          QM_REQUIRE_SUDO: '1'
+        run: node --test scripts/quirky-managed-smoke/exec-trace.test.mjs
+      - name: Run the smoke rounds
+        run: |
+          node --version
+          node scripts/quirky-managed-smoke/smoke.mjs --binary "$RUNNER_TEMP/app/hermes-gateway" --out "$RUNNER_TEMP/evidence"
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: quirky-managed-smoke-evidence
+          path: ${{ runner.temp }}/evidence/
+          retention-days: 30
+
+  retain:
+    name: Retain the qualified artifact and check the previous one
+    needs: [managed-tests, standard-tests, smoke]
+    if: ${{ !inputs.smoke_artifact_run }}
+    runs-on: macos-15
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
+        with:
+          ref: ${{ env.BUILD_SHA }}
+          persist-credentials: false
+          sparse-checkout: packaging/quirky
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: quirky-managed-unsigned
+          path: ${{ runner.temp }}/qualified
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: quirky-managed-smoke-evidence
+          path: ${{ runner.temp }}/qualified/smoke
+      - name: Find and verify the last qualified artifact
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: packaging/quirky/check-rollback.sh "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID" "$RUNNER_TEMP/previous" "$RUNNER_TEMP/qualified/rollback.json"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: quirky-managed-qualified
+          path: ${{ runner.temp }}/qualified/
+          retention-days: 90
+          if-no-files-found: error

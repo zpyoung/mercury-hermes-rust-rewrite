@@ -36,6 +36,7 @@ mod plugin_worker;
 mod plugin_hooks;
 pub mod connector;
 pub mod skill_catalog;
+pub mod managed;
 pub mod managed_skills;
 mod managed_skill_tool;
 mod skill_page;

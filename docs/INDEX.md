@@ -6,6 +6,7 @@
 - [Follow a chat through Mercury](architecture.md) to understand the desktop, gateway, engine, storage, and recovery.
 - [Run and troubleshoot the app](local-runtime.md) for startup, configuration, profiles, logs, and backups.
 - [Build, test, and ship](development.md) to see what CI checks and how to run the relevant parts.
+- [Build the Quirky managed gateway](quirky-managed-build.md) to produce, verify and hand over the Python-free headless artifact Quirky installs.
 
 - [Use local voice](native-voice.md) with local Rust transcription and a custom wake phrase.
 

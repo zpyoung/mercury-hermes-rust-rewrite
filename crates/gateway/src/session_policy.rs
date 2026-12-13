@@ -44,6 +44,18 @@ impl ExecutionPolicyMode {
     }
 }
 
+/// The mode a gateway starts in. A managed build always requires a policy, whatever it was
+/// configured with; the environment can only raise the mode.
+pub(crate) fn launch_mode(managed: bool, configured: ExecutionPolicyMode) -> Result<ExecutionPolicyMode> {
+    if managed { ExecutionPolicyMode::Required } else { configured }.effective()
+}
+
+/// The `authorization` description of this contract, as `runtime.describe` and
+/// `hermes-gateway --build-info` report it.
+pub(crate) fn authorization(required: bool) -> Value {
+    json!({"contract":policy::EXTENSION,"supported_versions":[policy::VERSION],"required":required,"methods":METHODS})
+}
+
 /// The secret a managed host presents to the control socket. A process the
 /// model starts runs as the same OS user and can reach that socket, so in
 /// required mode the socket grants no authority without this key.
@@ -182,8 +194,7 @@ impl Shared {
 
     /// The `runtime.describe` `authorization` member.
     pub(crate) fn policy_description(&self) -> Value {
-        json!({"contract":policy::EXTENSION,"supported_versions":[policy::VERSION],
-            "required":self.execution_policy == ExecutionPolicyMode::Required,"methods":METHODS})
+        authorization(self.execution_policy == ExecutionPolicyMode::Required)
     }
 
     /// The session metadata summary, present only while a binding exists.
@@ -304,6 +315,18 @@ mod tests {
         assert_eq!(crate::permissions::operation("session.policy.get"), Some(crate::permissions::SessionOperation::Read));
         assert_eq!(ExecutionPolicyMode::default(), ExecutionPolicyMode::Optional);
         assert!(ExecutionPolicyMode::Required > ExecutionPolicyMode::Optional);
+    }
+
+    #[test]
+    fn a_managed_build_always_launches_in_required_mode() {
+        assert!(std::env::var_os(ExecutionPolicyMode::ENV).is_none(), "the test needs the mode variable unset");
+        assert_eq!(launch_mode(true, ExecutionPolicyMode::Optional).unwrap(), ExecutionPolicyMode::Required);
+        assert_eq!(launch_mode(true, ExecutionPolicyMode::Required).unwrap(), ExecutionPolicyMode::Required);
+        assert_eq!(launch_mode(false, ExecutionPolicyMode::Optional).unwrap(), ExecutionPolicyMode::Optional);
+        assert_eq!(launch_mode(false, ExecutionPolicyMode::Required).unwrap(), ExecutionPolicyMode::Required);
+        assert_eq!(authorization(true), json!({"contract":"execution-policy-v1","supported_versions":[1],"required":true,
+            "methods":["session.policy.bind","session.policy.get","session.policy.revoke"]}));
+        assert_eq!(authorization(false)["required"], false);
     }
 
     #[test]
