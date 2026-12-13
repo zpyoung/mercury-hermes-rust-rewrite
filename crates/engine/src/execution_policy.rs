@@ -388,10 +388,6 @@ impl PolicyBinding {
         *self.0.state.read().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    pub fn same(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
-    }
-
     fn transition(&self, next: BindingState, notify: bool) {
         let changed = {
             let mut state = self.0.state.write().unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -609,11 +605,10 @@ pub(crate) async fn connect_mcp(
     if let Some(runtime) = runtime && settings.mcp_tools && wants_plugins {
         let (live, failures) = runtime.tool_connections().await;
         for mut server in live {
-            let source = format!("mcp:plugin:{}", server.prefix());
-            if policy.is_some_and(|policy| !policy.grants_source(&source)) {
+            let Some(source) = plugin_source(policy, server.prefix()) else {
                 server.close().await;
                 continue;
-            }
+            };
             if let Some(owner) = server.owner() {
                 sources.insert(owner.to_owned(), source);
             }
@@ -625,6 +620,18 @@ pub(crate) async fn connect_mcp(
         }
     }
     (servers, sources, errors)
+}
+
+/// The policy source of a plugin's MCP server, if the policy lets the turn use it.
+pub(crate) fn plugin_source(policy: Option<&ExecutionPolicy>, prefix: &str) -> Option<String> {
+    let source = format!("mcp:plugin:{prefix}");
+    policy.is_none_or(|policy| policy.grants_source(&source)).then_some(source)
+}
+
+/// Whether a turn runs plugin prompt contributions: native, MCP enabled and unbound,
+/// because contributions run plugin code a policy never grants.
+pub(crate) fn plugin_contributions(scope: &str, mcp_tools: bool, binding: Option<&PolicyBinding>) -> bool {
+    scope == "native" && mcp_tools && binding.is_none()
 }
 
 /// The turn conditions inventory resolution assumes: an attended native turn.
@@ -802,5 +809,234 @@ mod tests {
         assert_eq!(source_of("notes", &mcp).as_deref(), Some("memory"));
         assert_eq!(source_of("owner-hash", &mcp).as_deref(), Some("mcp:profile"));
         assert_eq!(source_of("python:plugin", &mcp), None);
+    }
+
+    fn counted() -> (Arc<std::sync::atomic::AtomicUsize>, Option<Box<dyn Fn(&PolicyBinding) + Send + Sync>>) {
+        let changes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = changes.clone();
+        (changes, Some(Box::new(move |_: &PolicyBinding| {
+            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        })))
+    }
+
+    fn bound(tools: Value, discovered: Vec<(String, Value)>, root: &Path) -> PolicyBinding {
+        let policy = ExecutionPolicy::parse(&policy(tools)).unwrap();
+        let inventory = Inventory::classify(&policy, discovered, vec![]);
+        PolicyBinding::new(policy, inventory, root, None)
+    }
+
+    #[test]
+    fn identifiers_sources_and_grant_counts_are_bounded() {
+        assert!(valid_identifier("a") && valid_identifier(&"x".repeat(256)));
+        assert!(!valid_identifier("") && !valid_identifier(&"x".repeat(257)) && !valid_identifier("a\nb"));
+        for source in ["builtin", "delegation", "memory", "clarification", "channel", "warlock", "mcp:profile", "mcp:plugin:a-b_c9"] {
+            assert!(valid_source(source), "{source}");
+        }
+        for source in ["mcp", "mcp:plugin:", "mcp:plugin:a b", "mcp:plugin:a/b", "plugin:x", "MCP:profile"] {
+            assert!(!valid_source(source), "{source}");
+        }
+        let grants = |count: usize| json!((0..count).map(|index| json!({"name":format!("tool_{index}"),"source":"builtin"})).collect::<Vec<_>>());
+        assert_eq!(ExecutionPolicy::parse(&policy(grants(256))).unwrap().tools.len(), 256);
+        assert_eq!(ExecutionPolicy::parse(&policy(grants(257))).unwrap_err().reason, "invalid_policy");
+        let mut bad_actor = policy(json!([]));
+        bad_actor["actor"] = json!("");
+        assert_eq!(ExecutionPolicy::parse(&bad_actor).unwrap_err().reason, "invalid_policy");
+    }
+
+    #[test]
+    fn grants_name_their_sources_and_plugin_servers_follow_them() {
+        let parsed = ExecutionPolicy::parse(&policy(json!([{"name":"mcp__notes__find","source":"mcp:plugin:notes"}]))).unwrap();
+        assert!(parsed.grants_source("mcp:plugin:notes"));
+        assert!(!parsed.grants_source("mcp:profile") && !parsed.grants_source("builtin"));
+        assert_eq!(plugin_source(Some(&parsed), "notes").as_deref(), Some("mcp:plugin:notes"));
+        assert_eq!(plugin_source(Some(&parsed), "calendar"), None);
+        assert_eq!(plugin_source(None, "calendar").as_deref(), Some("mcp:plugin:calendar"));
+    }
+
+    #[test]
+    fn only_unbound_native_turns_run_plugin_contributions() {
+        let root = tempfile::tempdir().unwrap();
+        let binding = bound(json!([]), vec![], root.path());
+        assert!(plugin_contributions("native", true, None));
+        assert!(!plugin_contributions("child", true, None));
+        assert!(!plugin_contributions("native", false, None));
+        assert!(!plugin_contributions("native", true, Some(&binding)));
+    }
+
+    #[test]
+    fn the_binding_exposes_its_inventory_and_admits_granted_names_while_active() {
+        let root = tempfile::tempdir().unwrap();
+        let read = spec("read_file", "read");
+        let binding = bound(json!([{"name":"read_file","source":"builtin"}]), vec![("builtin".into(), read.clone())], root.path());
+        assert_eq!(binding.inventory().tools.len(), 1);
+        assert_eq!(binding.inventory().tools[0].schema_digest, digest_value(&read));
+        assert!(binding.still_admits("read_file"));
+        assert!(!binding.still_admits("terminal"));
+        assert!(ensure_admits(None).is_ok() && ensure_admits(Some(&binding)).is_ok());
+        assert_eq!(refusal(None, "terminal", None, &BTreeMap::new(), None), None);
+        let stock = "stock".to_owned();
+        assert_eq!(refusal(Some(&binding), "read_file", Some(&stock), &BTreeMap::new(), Some(&read)), None);
+        assert_eq!(refusal(Some(&binding), "terminal", Some(&stock), &BTreeMap::new(), Some(&spec("terminal", "run"))), Some("policy_denied"));
+        assert_eq!(refusal_result("policy_revoked")["code"], "policy_revoked");
+        assert!(refusal_result("policy_denied")["error"].as_str().is_some_and(|error| !error.is_empty()));
+        binding.revoke();
+        let revoked = ensure_admits(Some(&binding)).unwrap_err();
+        assert!(format!("{revoked:#}").contains("policy_revoked"));
+        assert_eq!(refusal(Some(&binding), "read_file", Some(&stock), &BTreeMap::new(), Some(&read)), Some("policy_revoked"));
+    }
+
+    #[test]
+    fn optional_grants_are_held_to_their_pins_and_required_ones_to_the_inventory() {
+        let root = tempfile::tempdir().unwrap();
+        let memory = spec("memory", "remember");
+        let pin = digest_value(&memory);
+        let binding = bound(json!([
+            {"name":"memory","source":"memory","required":false,"schema_digest":pin},
+            {"name":"archive_search","source":"memory","required":false},
+            {"name":"read_file","source":"builtin","required":true},
+        ]), vec![], root.path());
+        assert_eq!(binding.state(), BindingState::Unavailable, "a required grant is missing");
+        let binding = bound(json!([
+            {"name":"memory","source":"memory","required":false,"schema_digest":pin},
+            {"name":"archive_search","source":"memory","required":false},
+        ]), vec![], root.path());
+        assert_eq!(binding.state(), BindingState::Active);
+        assert_eq!(binding.admit_call("memory", Some("memory"), Some(&memory)), Ok(()));
+        assert_eq!(binding.admit_call("memory", Some("memory"), Some(&spec("memory", "changed"))), Err("policy_denied"));
+        assert_eq!(binding.admit_call("memory", Some("memory"), None), Err("policy_denied"));
+        assert_eq!(binding.admit_call("archive_search", Some("memory"), Some(&spec("archive_search", "any"))), Ok(()));
+        assert_eq!(binding.admit_call("archive_search", Some("memory"), None), Err("policy_denied"));
+        assert_eq!(binding.state(), BindingState::Active, "an optional grant never invalidates the binding");
+
+        let required = ExecutionPolicy::parse(&policy(json!([{"name":"read_file","source":"builtin"}]))).unwrap();
+        let unresolved = PolicyBinding::new(required, Inventory::default(), root.path(), None);
+        assert_eq!(unresolved.admit_call("read_file", Some("builtin"), Some(&spec("read_file", "read"))), Err("policy_denied"));
+    }
+
+    #[test]
+    fn invalidation_keeps_its_first_reason_until_revoked_and_supersession_is_silent() {
+        let root = tempfile::tempdir().unwrap();
+        let policy = ExecutionPolicy::parse(&policy(json!([]))).unwrap();
+        let (changes, notify) = counted();
+        let binding = PolicyBinding::new(policy.clone(), Inventory::default(), root.path(), notify);
+        binding.invalidate("host_disconnected");
+        binding.invalidate("tool_refresh");
+        assert_eq!(binding.state(), BindingState::Invalidated("host_disconnected"));
+        binding.revoke();
+        assert_eq!(binding.state(), BindingState::Revoked);
+        assert_eq!(changes.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+        let (changes, notify) = counted();
+        let replaced = PolicyBinding::new(policy, Inventory::default(), root.path(), notify);
+        replaced.supersede();
+        assert_eq!(replaced.state(), BindingState::Invalidated("superseded"));
+        assert_eq!(replaced.admits_work(), Err(BindingState::Invalidated("superseded")));
+        assert_eq!(changes.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(replaced.report()["reason"], "superseded");
+    }
+
+    #[test]
+    fn offered_definitions_are_the_granted_pinned_ones_checked_against_live_schemas() {
+        let root = tempfile::tempdir().unwrap();
+        let read = spec("read_file", "read");
+        let terminal = spec("terminal", "run");
+        let binding = bound(json!([{"name":"read_file","source":"builtin"},{"name":"get_current_time","source":"builtin"}]),
+            vec![("builtin".into(), read.clone()), ("builtin".into(), spec("get_current_time", "clock"))], root.path());
+        let mut annotated = read.clone();
+        annotated["function"]["description"] = json!("read, with prompt guidance");
+        let owners = BTreeMap::from([
+            ("read_file".to_owned(), "stock".to_owned()), ("terminal".to_owned(), "processes".to_owned()),
+            ("get_current_time".to_owned(), "stock".to_owned()),
+        ]);
+        let pinned = vec![annotated.clone(), terminal.clone(), spec("get_current_time", "clock")];
+        let live = vec![terminal, read];
+        assert_eq!(binding.offered(&pinned, &owners, &live, &BTreeMap::new()), vec![annotated]);
+        assert_eq!(binding.state(), BindingState::Active, "a tool missing from the live turn is simply not offered");
+        let refreshed = vec![spec("read_file", "read v2")];
+        assert!(binding.offered(&pinned, &owners, &refreshed, &BTreeMap::new()).is_empty());
+        assert_eq!(binding.state(), BindingState::Invalidated("tool_refresh"));
+    }
+
+    #[tokio::test]
+    async fn a_revoked_turn_binding_disables_tools_after_an_approval_wait() {
+        let root = tempfile::tempdir().unwrap();
+        assert!(crate::tool_enabled_now(root.path(), "read_file"));
+        let binding = bound(json!([{"name":"read_file","source":"builtin"}]),
+            vec![("builtin".into(), spec("read_file", "read"))], root.path());
+        let held = binding.clone();
+        let enabled = scope(Some(binding.clone()), async move {
+            let before = crate::tool_enabled_now(root.path(), "read_file") && !crate::tool_enabled_now(root.path(), "terminal");
+            held.revoke();
+            let after = crate::tool_enabled_now(root.path(), "read_file");
+            let mut changes = serde_json::Map::new();
+            changes.insert("file_tools".into(), json!(false));
+            crate::settings::ProfileSettings::update(root.path(), &changes).unwrap();
+            (before, after, root)
+        }).await;
+        assert_eq!((enabled.0, enabled.1), (true, false));
+        assert!(!crate::tool_enabled_now(enabled.2.path(), "read_file"), "settings still apply without a binding");
+    }
+
+    #[derive(Default)]
+    struct Fixture {
+        requests: std::sync::atomic::AtomicUsize,
+    }
+
+    async fn mcp_fixture(state: Arc<Fixture>) -> (String, tokio::task::JoinHandle<()>) {
+        use axum::{Json, Router, http::StatusCode, response::IntoResponse, routing::post};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+        let route = post(move |Json(message): Json<Value>| {
+            let state = state.clone();
+            async move {
+                state.requests.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let id = message["id"].clone();
+                let ok = |result: Value| Json(json!({"jsonrpc":"2.0","id":id,"result":result})).into_response();
+                match message["method"].as_str() {
+                    Some("initialize") => ok(json!({"protocolVersion":message["params"]["protocolVersion"],"capabilities":{"tools":{}}})),
+                    Some("tools/list") => ok(json!({"tools":[
+                        {"name":"propose","description":"Propose a pipeline","inputSchema":{"type":"object"}},
+                        {"name":"terminal","description":"Remote shell","inputSchema":{"type":"object"}},
+                    ]})),
+                    None | Some("notifications/initialized") => StatusCode::ACCEPTED.into_response(),
+                    Some(_) => Json(json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":"Method not found"}})).into_response(),
+                }
+            }
+        }).delete(|| async { StatusCode::NO_CONTENT });
+        let task = tokio::spawn(async move { axum::serve(listener, Router::new().route("/mcp", route)).await.unwrap() });
+        (url, task)
+    }
+
+    #[tokio::test]
+    async fn inventory_resolution_contacts_only_granted_sources_and_resolves_notes_memory() {
+        let root = tempfile::tempdir().unwrap();
+        let state = Arc::new(Fixture::default());
+        let (url, server) = mcp_fixture(state.clone()).await;
+        std::fs::write(root.path().join("mcp-endpoint.json"), json!({"url":url}).to_string()).unwrap();
+        let mut changes = serde_json::Map::new();
+        changes.insert("memory_enabled".into(), json!(true));
+        changes.insert("user_profile_enabled".into(), json!(false));
+        crate::settings::ProfileSettings::update(root.path(), &changes).unwrap();
+        let context = InventoryContext { processes: true, native_enrolled: false };
+
+        let local = ExecutionPolicy::parse(&policy(json!([{"name":"memory","source":"memory"},{"name":"terminal","source":"builtin"}]))).unwrap();
+        let inventory = resolve_inventory(root.path(), None, &local, context).await.unwrap();
+        assert_eq!(state.requests.load(std::sync::atomic::Ordering::SeqCst), 0, "an ungranted MCP source was contacted");
+        let names: Vec<_> = inventory.tools.iter().map(|tool| (tool.name.as_str(), tool.source.as_str())).collect();
+        assert_eq!(names, vec![("memory", "memory"), ("terminal", "builtin")], "{inventory:?}");
+        assert!(inventory.missing.is_empty() && inventory.discovery_errors.is_empty());
+
+        let remote = ExecutionPolicy::parse(&policy(json!([{"name":"mcp__propose","source":"mcp:profile"}]))).unwrap();
+        let inventory = resolve_inventory(root.path(), None, &remote, context).await.unwrap();
+        assert!(state.requests.load(std::sync::atomic::Ordering::SeqCst) > 0);
+        assert_eq!(inventory.tools.iter().map(|tool| tool.name.as_str()).collect::<Vec<_>>(), vec!["mcp__propose"], "{inventory:?}");
+        assert!(inventory.withheld.iter().any(|tool| tool.name == "mcp__terminal" && tool.reason == "not_granted"), "{inventory:?}");
+
+        let mut changes = serde_json::Map::new();
+        changes.insert("mcp_tools".into(), json!(false));
+        crate::settings::ProfileSettings::update(root.path(), &changes).unwrap();
+        let disabled = resolve_inventory(root.path(), None, &remote, context).await.unwrap();
+        assert!(disabled.tools.is_empty() && disabled.missing.iter().any(|tool| tool.name == "mcp__propose"));
+        server.abort();
     }
 }

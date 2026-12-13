@@ -756,9 +756,7 @@ impl Session {
             plugins::PluginRuntime::new_route(self.profile_root.clone(), Some(active_provider_route(&provider)))
         }).clone());
         let turn = &self.history.turns[index];
-        // Plugin prompt contributions run plugin code, which a bound policy does not grant.
-        let native_contributions = matches!((scope, self.settings.mcp_tools), ("native", true))
-            && controls.execution_policy.is_none();
+        let native_contributions = execution_policy::plugin_contributions(scope, self.settings.mcp_tools, controls.execution_policy.as_ref());
         let plugin_references = if native_contributions {
             references::parse_plugins(&turn.prompt)
         } else {
@@ -1654,7 +1652,7 @@ async fn handle_tool(call: &ToolCall, index: usize, events: &Sender<Event>, cont
     // Local operations are bounded and have one atomic commit. Execute synchronously once
     // approved so cancelling the model future cannot detach an in-flight filesystem write.
     let Ok(current) = settings::ProfileSettings::load(profile) else { return Ok((false, unavailable_tool())); };
-    if !current.tool_enabled(&call.name) { return Ok((false, unavailable_tool())); }
+    if !current.tool_enabled(&call.name) || !execution_policy::current_admits(&call.name) { return Ok((false, unavailable_tool())); }
     let mut value = match external {
         Some(mcp) => {
             if !mcp.current(profile, &current) || !mcp.matches_spec(&call.name, contract.spec)

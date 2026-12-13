@@ -768,6 +768,7 @@ printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"finished":true}}'"#;
         tokio::spawn(async move { axum::serve(listener,Router::new().route("/mcp",post(endpoint))).await.unwrap(); });
         let mut client=Mcp::connect(&format!("http://{addr}/mcp"),Some("fixture-token".into())).await.unwrap();
         assert!(client.contains("mcp__echo"));
+        assert_eq!(client.prefix(), "mcp");
         assert_eq!(client.specs()[0]["function"]["name"],"mcp__echo");
         assert_eq!(client.call("mcp__echo",&json!({"value":"worked"})).await.unwrap()["content"][0]["text"],"worked");
         assert!(client.call("mcp__missing",&json!({})).await.is_err());
