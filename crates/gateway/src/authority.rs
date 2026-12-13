@@ -794,6 +794,14 @@ impl Shared {
         let input = member.zip(input.as_deref()).map_or(input.clone(), |(actor, id)| {
             Some(format!("teams:{}:{id}", actor.member()))
         });
+        // A retried submission reconciles to its receipt; only new work needs the policy.
+        let retry = input.as_deref().is_some_and(|id| {
+            lock(&session.view).authority.receipts.iter().any(|receipt| receipt.input_id.as_deref() == Some(id))
+        });
+        if !retry {
+            let policy_session = lock(&session.summary).id.clone();
+            self.admit_under_policy(&policy_session)?;
+        }
         let receipt = self.admit(session, text, attachments, input, queue, origin, fence).await?;
         if canonical { Ok(receipt) } else { Ok(json!({"status":"streaming","admission_id":receipt["admission_id"]})) }
     }

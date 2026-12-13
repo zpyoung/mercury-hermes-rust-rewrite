@@ -1,0 +1,199 @@
+{
+  "contract": "execution-policy-v1",
+  "canonicalization": "UTF-8 JSON with object keys sorted by code point, no insignificant whitespace, strings escaped as JSON.stringify does (non-ASCII kept raw), integers only; digest is sha256 over those bytes, written sha256:<lowercase hex>. A policy is hashed after normalization: required is always present (default true) and an absent schema_digest is omitted. A tool definition is hashed as offered to the model: {type:function,function:{name,description,parameters}}; an MCP tool is named <prefix>__<name>, described by its description (\"External MCP tool\" when absent) and takes inputSchema as parameters; the profile endpoint's prefix is mcp.",
+  "policies": [
+    {
+      "name": "empty",
+      "input": {
+        "version": 1,
+        "policy_id": "quirky-reviewer",
+        "revision": 1,
+        "actor": "quirky-supervisor",
+        "role": "reviewer",
+        "profile": "profile-0123",
+        "session": "session-0123",
+        "gateway_generation": 7,
+        "tools": []
+      },
+      "normalized": {
+        "version": 1,
+        "policy_id": "quirky-reviewer",
+        "revision": 1,
+        "actor": "quirky-supervisor",
+        "role": "reviewer",
+        "profile": "profile-0123",
+        "session": "session-0123",
+        "gateway_generation": 7,
+        "tools": []
+      },
+      "canonical": "{\"actor\":\"quirky-supervisor\",\"gateway_generation\":7,\"policy_id\":\"quirky-reviewer\",\"profile\":\"profile-0123\",\"revision\":1,\"role\":\"reviewer\",\"session\":\"session-0123\",\"tools\":[],\"version\":1}",
+      "digest": "sha256:f1ed4acd3aa3566153d3986ae8656050ce9734344864d4fc66c13046435e8275"
+    },
+    {
+      "name": "defaults_filled",
+      "input": {
+        "version": 1,
+        "policy_id": "quirky-reviewer",
+        "revision": 1,
+        "actor": "quirky-supervisor",
+        "role": "reviewer",
+        "profile": "profile-0123",
+        "session": "session-0123",
+        "gateway_generation": 7,
+        "tools": [
+          {
+            "source": "builtin",
+            "name": "read_file"
+          }
+        ]
+      },
+      "normalized": {
+        "version": 1,
+        "policy_id": "quirky-reviewer",
+        "revision": 1,
+        "actor": "quirky-supervisor",
+        "role": "reviewer",
+        "profile": "profile-0123",
+        "session": "session-0123",
+        "gateway_generation": 7,
+        "tools": [
+          {
+            "name": "read_file",
+            "source": "builtin",
+            "required": true
+          }
+        ]
+      },
+      "canonical": "{\"actor\":\"quirky-supervisor\",\"gateway_generation\":7,\"policy_id\":\"quirky-reviewer\",\"profile\":\"profile-0123\",\"revision\":1,\"role\":\"reviewer\",\"session\":\"session-0123\",\"tools\":[{\"name\":\"read_file\",\"required\":true,\"source\":\"builtin\"}],\"version\":1}",
+      "digest": "sha256:f9bd39193314119f2875e54c1cc55932fe5ea982d850f540cffccd877ea86383"
+    },
+    {
+      "name": "pinned_mcp_and_optional_memory",
+      "input": {
+        "tools": [
+          {
+            "schema_digest": "sha256:63fd9174424f546cfcd3785d13ecfa418889fad8025e510835803100bd7a8830",
+            "source": "mcp:profile",
+            "name": "mcp__propose"
+          },
+          {
+            "required": false,
+            "name": "memory",
+            "source": "memory"
+          }
+        ],
+        "session": "session-0123",
+        "role": "reviewer",
+        "revision": 2,
+        "profile": "profile-0123",
+        "policy_id": "quirky-reviewer",
+        "version": 1,
+        "gateway_generation": 7,
+        "actor": "quirky-supervisor"
+      },
+      "normalized": {
+        "version": 1,
+        "policy_id": "quirky-reviewer",
+        "revision": 2,
+        "actor": "quirky-supervisor",
+        "role": "reviewer",
+        "profile": "profile-0123",
+        "session": "session-0123",
+        "gateway_generation": 7,
+        "tools": [
+          {
+            "name": "mcp__propose",
+            "source": "mcp:profile",
+            "schema_digest": "sha256:63fd9174424f546cfcd3785d13ecfa418889fad8025e510835803100bd7a8830",
+            "required": true
+          },
+          {
+            "name": "memory",
+            "source": "memory",
+            "required": false
+          }
+        ]
+      },
+      "canonical": "{\"actor\":\"quirky-supervisor\",\"gateway_generation\":7,\"policy_id\":\"quirky-reviewer\",\"profile\":\"profile-0123\",\"revision\":2,\"role\":\"reviewer\",\"session\":\"session-0123\",\"tools\":[{\"name\":\"mcp__propose\",\"required\":true,\"schema_digest\":\"sha256:63fd9174424f546cfcd3785d13ecfa418889fad8025e510835803100bd7a8830\",\"source\":\"mcp:profile\"},{\"name\":\"memory\",\"required\":false,\"source\":\"memory\"}],\"version\":1}",
+      "digest": "sha256:06a038d43099e01c6784a63e49e0dec930b7876d500a16a99f633845c9235568"
+    }
+  ],
+  "tools": [
+    {
+      "name": "mcp_propose",
+      "prefix": "mcp",
+      "mcp_tool": {
+        "name": "propose",
+        "description": "Propose a pipeline",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "title": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "definition": {
+        "type": "function",
+        "function": {
+          "name": "mcp__propose",
+          "description": "Propose a pipeline",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "title": {
+                "type": "string"
+              }
+            }
+          }
+        }
+      },
+      "canonical": "{\"function\":{\"description\":\"Propose a pipeline\",\"name\":\"mcp__propose\",\"parameters\":{\"properties\":{\"title\":{\"type\":\"string\"}},\"type\":\"object\"}},\"type\":\"function\"}",
+      "digest": "sha256:63fd9174424f546cfcd3785d13ecfa418889fad8025e510835803100bd7a8830"
+    },
+    {
+      "name": "mcp_escapes",
+      "prefix": "mcp",
+      "mcp_tool": {
+        "name": "summarize",
+        "description": "Résumé \"quoted\"\nline\ttab \\ back",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "n": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 100
+            }
+          },
+          "required": [
+            "n"
+          ]
+        }
+      },
+      "definition": {
+        "type": "function",
+        "function": {
+          "name": "mcp__summarize",
+          "description": "Résumé \"quoted\"\nline\ttab \\ back",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "n": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 100
+              }
+            },
+            "required": [
+              "n"
+            ]
+          }
+        }
+      },
+      "canonical": "{\"function\":{\"description\":\"Résumé \\\"quoted\\\"\\nline\\ttab \\\\ back\",\"name\":\"mcp__summarize\",\"parameters\":{\"properties\":{\"n\":{\"maximum\":100,\"minimum\":0,\"type\":\"integer\"}},\"required\":[\"n\"],\"type\":\"object\"}},\"type\":\"function\"}",
+      "digest": "sha256:a458f9a593794280060ac2f1f77cf10761e6d98d57a08834a0a965e50f3dc91e"
+    }
+  ]
+}

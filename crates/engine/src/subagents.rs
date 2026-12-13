@@ -190,7 +190,8 @@ async fn run_child(
         }
     });
     let expires_at = crate::hosted_effects::expires_at_ms();
-    let controls = child_turn_controls(parent.unattended, progress.background, expires_at, wire);
+    let mut controls = child_turn_controls(parent.unattended, progress.background, expires_at, wire);
+    controls.execution_policy = parent.policy.clone();
     let result = {
         let turn = child.execute(config, options, prompt, vec![], tx, cancel.clone(), expires_at.is_none(), controls);
         tokio::pin!(turn);

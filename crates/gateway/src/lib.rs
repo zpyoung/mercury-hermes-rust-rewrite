@@ -50,6 +50,8 @@ mod authority;
 mod plugin_updates;
 mod scheduler;
 mod session_loop;
+mod session_policy;
+pub use session_policy::{ExecutionPolicyMode, HostKey};
 mod catalog;
 mod drain;
 mod host;
@@ -103,7 +105,7 @@ use tokio::{
 use uuid::Uuid;
 
 const PROTOCOL: &str = "hermes-gateway-v1";
-const RUNTIME_CAPABILITIES: &[&str] = &["session-authority-v1", "rust-engine-subset-v1", "event-replay-v1", "session-recovery-v1"];
+const RUNTIME_CAPABILITIES: &[&str] = &["session-authority-v1", "rust-engine-subset-v1", "event-replay-v1", "session-recovery-v1", "execution-policy-v1"];
 const TICKET_PREFIX: &str = "hermes-gateway-ticket.";
 const TICKET_TTL: Duration = Duration::from_secs(30);
 const MAX_SESSIONS: usize = 64;
@@ -214,6 +216,11 @@ pub struct GatewayConfig {
     pub stock_adapters: Vec<messaging::StockAdapter>,
     pub teams_plugin: Option<stock_plugins::TeamsPlugin>,
     pub messaging_audio: Option<Arc<dyn messaging::AudioService>>,
+    /// Whether turns need a host-issued execution policy. `HERMES_GATEWAY_EXECUTION_POLICY=required`
+    /// raises this at start; nothing lowers it.
+    pub execution_policy: ExecutionPolicyMode,
+    /// The key the host presents to the control socket. Required mode refuses to start without one.
+    pub host_key: Option<HostKey>,
     #[cfg(any(test, feature = "test-support"))]
     telegram_transport: Option<Arc<dyn hermes_telegram::Transport>>,
     #[cfg(test)]
@@ -234,11 +241,21 @@ impl GatewayConfig {
             stock_adapters: Vec::new(),
             teams_plugin: None,
             messaging_audio: None,
+            execution_policy: ExecutionPolicyMode::Optional,
+            host_key: None,
             #[cfg(any(test, feature = "test-support"))]
             telegram_transport: None,
             #[cfg(test)]
             oauth_fixture: None,
         }
+    }
+
+    /// Run no turn without an active host-issued policy, and grant control-socket
+    /// authority only to the holder of `host_key`. Nothing at runtime relaxes this.
+    pub fn require_execution_policy(&mut self, host_key: HostKey) -> &mut Self {
+        self.execution_policy = ExecutionPolicyMode::Required;
+        self.host_key = Some(host_key);
+        self
     }
 }
 
@@ -505,6 +522,14 @@ impl Gateway {
             Some(transport) => telegram_host::Host::with_transport(library.root(), shutdown.clone(), transport),
             None => telegram_host::Host::new(library.root(), shutdown.clone()),
         };
+        let execution_policy = config.execution_policy.effective()?;
+        if execution_policy == ExecutionPolicyMode::Required {
+            ensure!(config.host_key.is_some(), "Required execution policy needs a host key (--host-key-stdin)");
+            ensure!(!config.allow_remote, "Required execution policy serves loopback clients only");
+            // A same-user process can read a saved or inherited token, so managed mode never
+            // honors one: the bearer token is fresh, held in memory, and given only to the host.
+            config.token = format!("{}{}", new_id(), new_id());
+        }
         let authority_epoch = owner::advance_authority_epoch(library.root())?;
         let provider = Arc::new(StdMutex::new(provider::ProviderState {
             config: provider_config.clone(),
@@ -515,6 +540,9 @@ impl Gateway {
             _owner_lock: owner_lock,
             _signal_profile_release: profile_released.clone().drop_guard(),
             authority_epoch,
+            execution_policy,
+            host_key: config.host_key.take(),
+            policies: session_policy::Policies::default(),
             hosted_rooms: config.hosted_rooms,
             profile_id,
             memory: profile_memory::NativeSlot::new(library.clone(), &profile_name, provider.clone()),
@@ -729,6 +757,9 @@ struct ListFilter {
 
 struct Shared {
     authority_epoch: u64,
+    execution_policy: ExecutionPolicyMode,
+    host_key: Option<HostKey>,
+    policies: session_policy::Policies,
     hosted_rooms: bool,
     profile_id: String,
     profile_name: String,
@@ -1580,7 +1611,10 @@ impl Shared {
         let settings = lock(&session.settings);
         let config = lock(&session.config);
         let view = lock(&session.view);
-        let info = self.session_info(&summary, &settings, &config, &view);
+        let mut info = self.session_info(&summary, &settings, &config, &view);
+        if let Some(policy) = self.policy_summary(&summary.id) {
+            info["execution_policy"] = policy;
+        }
         with_approval_mode(info, &view, &configured_approval_mode)
     }
 
@@ -1604,7 +1638,7 @@ impl Shared {
             "project_id":summary.project_id,"generation_options":settings.generation_options,"cwd":settings.cwd.as_ref().map(|p|p.to_string_lossy().to_string()).unwrap_or_default(),
             "running":view.running,"pending":view.authority.pending(&self.profile_id, &summary.id, self.authority_epoch),"execution_generation":view.generation,"revision":view.revision,
             "turn_started_at":view.started,"started_at":epoch_time(&summary.created_at),
-            "yolo":false,"tools":{"rust":if settings.is_telegram_session() { vec![] } else { tool_names() }},"skills":{},"mcp_servers":[],
+            "yolo":false,"tools":{"rust":self.session_tool_names(&summary.id, settings)},"skills":{},"mcp_servers":[],
             "terminal_backend":"rust","replay_epoch":view.replay_epoch,"last_sequence":view.sequence,
             "credential_warning": if provider_changed {
                 Some(provider_catalog::PROVIDER_CHANGED)
@@ -1612,6 +1646,22 @@ impl Shared {
                 Some("Set HERMES_RUST_API_KEY or OPENROUTER_API_KEY before starting the gateway")
             } else { None }
         })
+    }
+
+    /// The tools a session may run: a binding's active inventory, nothing while a
+    /// required policy is missing, and otherwise the profile's native tools.
+    fn session_tool_names(&self, session: &str, settings: &Settings) -> Vec<String> {
+        if settings.is_telegram_session() {
+            return Vec::new();
+        }
+        match self.policies.current(session) {
+            Some(binding) if binding.state() == hermes_engine::execution_policy::BindingState::Active => {
+                binding.inventory().tools.iter().map(|tool| tool.name.clone()).collect()
+            }
+            Some(_) => Vec::new(),
+            None if self.execution_policy == ExecutionPolicyMode::Required => Vec::new(),
+            None => tool_names(),
+        }
     }
 
     fn snapshot(&self, session: &LiveSession, peer: &Peer, omit: bool) -> Value {
@@ -1694,6 +1744,9 @@ impl Shared {
     }
 
     fn allows_method(&self, peer: &Peer, method: &str) -> bool {
+        if self.execution_policy == ExecutionPolicyMode::Required && session_policy::ambient(peer) {
+            return permissions::handshake(method) || matches!(method, "rpc.discover" | "runtime.describe");
+        }
         if peer.peer_route().is_some() {
             return permissions::handshake(method)
                 || matches!(method, "rpc.discover" | "runtime.describe" | "peer.submit" | "peer.result");
@@ -1703,6 +1756,9 @@ impl Shared {
         }
         if matches!(method, "delegation.list" | "delegation.cancel") {
             return can_read_delegations(peer);
+        }
+        if session_policy::host_only(method) {
+            return session_policy::is_host(peer);
         }
         if matches!(method, "session.route" | "session.handoff" | "room.handoff") {
             return peer.canonical && peer.local_native && !peer.scoped()
@@ -1765,6 +1821,7 @@ impl Shared {
             "gateway.ping" => Ok(json!({"ok":true})),
             "runtime.describe" => {
                 let mut result = json!({"instance_id":self.instance_id,"profile_id":self.profile_id,"authority_epoch":self.authority_epoch,"capabilities":RUNTIME_CAPABILITIES,"skin":{}});
+                result["authorization"] = self.policy_description();
                 result["hosted_room_execution"] = json!(self.can_execute_hosted_rooms(peer).await);
                 if !peer.scoped() {
                     result["session_create"] = json!({"sources":["cli","tui","gui","acp","tool","oneshot"],"parameters":["request_id","source","cwd","model","provider","title","cols"]});
@@ -1776,6 +1833,7 @@ impl Shared {
                 let methods: Vec<_> = METHODS.iter().chain(methods::METHODS).chain(teams::METHODS)
                     .chain(roster_sessions::METHODS).chain(governed_memory::METHODS)
                     .filter(|method| peer.member.is_none_or(|actor| self.member_discovers(&actor, method)))
+                    .chain(session_policy::METHODS.iter().filter(|_| peer.member.is_none()))
                     .map(|method| (*method).to_owned())
                     .chain(self.messaging.stock_methods().into_iter().filter(|_| peer.member.is_none()))
                     .filter(|method| self.allows_method(peer, method)).collect();
@@ -1822,6 +1880,9 @@ impl Shared {
             "session.handoff" => self.handoff_route(params).await,
             "room.handoff" => self.handoff_hosted_room(params).await,
             "session.create" => self.create(params, peer).await,
+            "session.policy.bind" | "session.policy.get" | "session.policy.revoke" => {
+                self.policy_method(method, params, peer).await
+            }
             "session.list" | "session.active_list" => {
                 self.list(params, peer, method == "session.active_list")
                     .await
@@ -2164,7 +2225,12 @@ impl Shared {
             }
             _ => {
                 let Some((adapter, operation)) = self.messaging.stock_method(method) else {
-                    return self.profile_method(method, params, peer).await;
+                    let result = self.profile_method(method, params, peer).await;
+                    // A changed tool configuration needs every binding to be resolved again.
+                    if result.is_ok() && matches!(method, "config.set" | "reload.mcp" | "skills.reload") {
+                        self.policies.invalidate_all("configuration_changed");
+                    }
+                    return result;
                 };
                 if operation == "list" {
                     let connections = self.messaging.stock_connections(adapter).await.map_err(RpcError::internal)?;
@@ -3251,7 +3317,10 @@ impl Shared {
                 }
             });
         }
+        // Revocation and invalidation reach queued turns here, before any provider request.
+        let turn_policy = self.turn_policy(&id);
         let controls = hermes_engine::TurnControls {
+            execution_policy: turn_policy.clone().ok().flatten(),
             restricted,
             unattended: admission.unattended,
             corrections: lock(&session.view).corrections.as_ref().map(|(_, receiver)| receiver.clone()),
@@ -3301,7 +3370,7 @@ impl Shared {
         self.emit(&session, "message.start", json!({"turn_id":stream.id}));
         self.emit(&session, "session.info", self.info(&session));
         let (tx, rx) = async_channel::bounded(1024);
-        let python = if restricted { None } else { tokio::select! {
+        let python = if restricted || !matches!(turn_policy, Ok(None)) { None } else { tokio::select! {
             biased;
             _ = cancel.cancelled() => None,
             memory = self.prepare_python_memory(&session, &admission) => memory,
@@ -3329,6 +3398,10 @@ impl Shared {
         {
             target.set_plugin_runtime(self.plugin_runtime(&profile).await);
         }
+        let preparation = match &turn_policy {
+            Err(reason) => Err(anyhow::anyhow!("The session execution policy refused this turn ({reason})")),
+            Ok(_) => preparation,
+        };
         let prior = engine.history().clone();
         let (result, mut history, reasoning_summaries, effective_route) = if let Err(error) = preparation {
             (Err(error), prior.clone(), Vec::new(), None)
@@ -4903,6 +4976,7 @@ async fn serve_socket(shared: Arc<Shared>, socket: WebSocket, canonical: bool, t
     };
     tokio::join!(read, dispatch);
     stop.cancel();
+    shared.policies.invalidate_bound_by(&peer.id);
     for (sid, session) in shared.sessions.lock().await.iter() {
         peer.unsubscribe(session, sid);
     }
