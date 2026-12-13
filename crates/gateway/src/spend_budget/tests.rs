@@ -70,7 +70,7 @@ async fn start_relay() -> (String, RelayFixture, JoinHandle<()>) {
     (url, fixture, server)
 }
 
-async fn gateway(home: &Path, relay: &str, managed: bool, hard: bool) -> Gateway {
+async fn start_gateway(home: &Path, relay: &str, managed: bool, hard: bool) -> RunningGateway {
     let provider = Config {
         kind: Default::default(), commandcode_env_zdr: None, cliproxyapi: None,
         base_url: relay.to_owned(), model: "claude-fixture".into(), api_key: ROUTE_TOKEN.into(),
@@ -177,7 +177,7 @@ fn a_bound_grant_is_kept_for_its_admission_and_never_rebound() {
 async fn a_standard_gateway_neither_advertises_nor_accepts_a_grant() {
     let (url, relay, server) = start_relay().await;
     let home = TempDir::new().unwrap();
-    let gateway = gateway(home.path(), &url, false, true).await;
+    let gateway = start_gateway(home.path(), &url, false, true).await;
     let (host, events) = peer(true);
     let described = call(&gateway.shared, &host, "runtime.describe", json!({})).await;
     assert!(!described["capabilities"].as_array().unwrap().contains(&json!(grant::EXTENSION)), "{described}");
@@ -197,7 +197,7 @@ async fn a_standard_gateway_neither_advertises_nor_accepts_a_grant() {
 async fn a_managed_gateway_without_a_relay_reports_mode_off_and_refuses_grants() {
     let (url, _relay, server) = start_relay().await;
     let home = TempDir::new().unwrap();
-    let gateway = gateway(home.path(), &url, true, false).await;
+    let gateway = start_gateway(home.path(), &url, true, false).await;
     let (host, events) = peer(true);
     let described = call(&gateway.shared, &host, "runtime.describe", json!({})).await;
     assert!(described["capabilities"].as_array().unwrap().contains(&json!(grant::EXTENSION)), "{described}");
@@ -215,7 +215,7 @@ async fn a_managed_gateway_without_a_relay_reports_mode_off_and_refuses_grants()
 async fn the_host_binds_one_grant_to_each_admission_and_never_rebinds_it() {
     let (url, relay, server) = start_relay().await;
     let home = TempDir::new().unwrap();
-    let gateway = gateway(home.path(), &url, true, true).await;
+    let gateway = start_gateway(home.path(), &url, true, true).await;
     let shared = &gateway.shared;
     let (host, events) = peer(true);
     let described = call(shared, &host, "runtime.describe", json!({})).await;
@@ -268,7 +268,7 @@ async fn the_host_binds_one_grant_to_each_admission_and_never_rebinds_it() {
 async fn a_queued_admission_runs_under_its_own_grant() {
     let (url, relay, server) = start_relay().await;
     let home = TempDir::new().unwrap();
-    let gateway = gateway(home.path(), &url, true, true).await;
+    let gateway = start_gateway(home.path(), &url, true, true).await;
     let shared = &gateway.shared;
     let (host, events) = peer(true);
     let sid = session(shared, &host).await;
@@ -294,7 +294,7 @@ async fn a_queued_admission_runs_under_its_own_grant() {
 async fn new_work_hard_budget_mode_cannot_attribute_is_refused() {
     let (url, _relay, server) = start_relay().await;
     let home = TempDir::new().unwrap();
-    let gateway = gateway(home.path(), &url, true, true).await;
+    let gateway = start_gateway(home.path(), &url, true, true).await;
     let grant = SpendGrant::parse(FIRST).unwrap();
     assert!(gateway.shared.admit_under_budget(Some(&grant), false).is_ok());
     let group = gateway.shared.admit_under_budget(Some(&grant), true).unwrap_err();
@@ -303,7 +303,7 @@ async fn new_work_hard_budget_mode_cannot_attribute_is_refused() {
     assert_eq!((ungranted.code, ungranted.data["reason"].as_str()), (4403, Some("spend_grant_required")));
     gateway.shutdown().await.unwrap();
     let off_home = TempDir::new().unwrap();
-    let off = gateway(off_home.path(), &url, true, false).await;
+    let off = start_gateway(off_home.path(), &url, true, false).await;
     assert!(off.shared.admit_under_budget(None, true).is_ok(), "mode off refuses nothing");
     off.shutdown().await.unwrap();
     server.abort();
