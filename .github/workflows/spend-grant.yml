@@ -35,7 +35,8 @@ jobs:
             sw_vers
           } | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Engine grant, provider, compaction and delegation unit tests
-        run: cargo test --locked -p hermes-engine --lib --no-fail-fast -- spend_grant provider:: context subagents execution_policy
+        run: |
+          cargo test --locked -p hermes-engine --lib --no-fail-fast -- spend_grant provider:: context subagents execution_policy
       - name: Engine turns in hard-budget mode against the relay fixture
         run: cargo test --locked -p hermes-engine --test spend_grant --no-fail-fast -- --nocapture
       - name: Gateway admission, describe and launch tests, standard build
