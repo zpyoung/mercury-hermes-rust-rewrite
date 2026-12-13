@@ -579,7 +579,7 @@ impl Gateway {
         let scheduler_task = scheduler::start(shared.clone(), scheduler_store);
         shared.skill_curator.note_activity();
         shared.gateway_tasks.spawn(skill_curator::run(shared.clone()));
-        if plugin_updates::allowed() {
+        if plugin_updates::allowed(hermes_engine::managed::MANAGED) {
             plugin_updates::start(shared.clone());
         }
         if stock_plugins::has_memory_plugin() {
@@ -1141,7 +1141,7 @@ fn managed_build_description() -> Value {
     use hermes_engine::managed;
     let enforced: &[u32] = if managed::MANAGED { managed::AUTHORIZATION_VERSIONS } else { &[] };
     json!({"profile":managed::PROFILE,
-        "unsupported_capabilities":managed::refused().iter().map(|c| c.id()).collect::<Vec<_>>(),
+        "unsupported_capabilities":managed::refused(managed::MANAGED).iter().map(|c| c.id()).collect::<Vec<_>>(),
         "authorization":{"contract":managed::AUTHORIZATION_CONTRACT,"required":managed::MANAGED,
             "supported_versions":enforced,"methods":managed::AUTHORIZATION_METHODS}})
 }

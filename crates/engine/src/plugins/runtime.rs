@@ -616,7 +616,7 @@ impl Activation {
             previous.stop_and_wait().await.context("Could not join an abandoned Python plugin startup")?;
             *worker_slot = None;
         }
-        crate::managed::refuse(crate::managed::Capability::PythonPlugins)?;
+        crate::managed::refuse(crate::managed::MANAGED, crate::managed::Capability::PythonPlugins)?;
         let (_installation, packages) = self.lock_packages(&runtime.root).await?;
         let path = python_host().context("The bundled Python host is unavailable")?;
         let plugin = dir(&runtime.root).join(&self.id);
@@ -675,7 +675,7 @@ impl Activation {
     }
 
     async fn bridge(&self, runtime: &PluginRuntime) -> Result<Mcp> {
-        crate::managed::refuse(crate::managed::Capability::PythonHostDiscovery)?;
+        crate::managed::refuse(crate::managed::MANAGED, crate::managed::Capability::PythonHostDiscovery)?;
         let _lifecycle = self.lifecycle.lock().await;
         ensure!(!runtime.closed.load(Ordering::Acquire), "Plugin runtime is closed");
         ensure!(self.active.load(Ordering::Acquire), "Plugin activation has ended");

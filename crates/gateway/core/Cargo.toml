@@ -55,9 +55,6 @@ tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
 webpki-roots = "0.26"
 
 [dev-dependencies]
-# `#[cfg_attr(test, mutants::skip)]` marks Quirky managed-build gates, which compile to no-ops in
-# the default build that mutation testing uses; the quirky-managed workflow tests them.
-mutants = "0.0.3"
 # Exercise the optional Warlock path in tests and mutation checks.
 hermes-gateway-core = { path = ".", features = ["warlock"] }
 rcgen = "0.14"

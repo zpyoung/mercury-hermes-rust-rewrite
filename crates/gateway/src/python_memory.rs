@@ -181,7 +181,6 @@ impl PythonSource {
 }
 
 /// Why a managed build offers no plugin memory provider.
-#[cfg_attr(test, mutants::skip)]
 fn managed_memory_refusal() -> String {
     hermes_engine::managed::Unsupported(hermes_engine::managed::Capability::PythonMemory).to_string()
 }

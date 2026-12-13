@@ -58,7 +58,7 @@ fn command(path: &Path) -> Result<Vec<OsString>> {
     let extension = path.extension().and_then(|part| part.to_str()).unwrap_or_default().to_ascii_lowercase();
     Ok(match extension.as_str() {
         "py" => {
-            crate::managed::refuse(crate::managed::Capability::PythonCronScripts)?;
+            crate::managed::refuse(crate::managed::MANAGED, crate::managed::Capability::PythonCronScripts)?;
             let host = crate::plugins::python_host().context("This build has no Python to run the script with")?;
             vec![host.into(), "run".into(), path.into()]
         }
@@ -136,7 +136,7 @@ fn finished_output(mut bytes: Vec<u8>) -> String {
 pub(super) async fn run(profile: &Path, script: &str, workdir: Option<&Path>, timeout: Duration, cancelled: impl Fn() -> bool) -> Result<Output> {
     let path = resolve(profile, script)?;
     let argv = command(&path)?;
-    crate::managed::check_program(&argv[0], &argv[1..])?;
+    crate::managed::check_program(crate::managed::MANAGED, &argv[0], &argv[1..])?;
     let directory = workdir.map_or_else(|| path.parent().expect("a script has a folder").to_owned(), Path::to_owned);
     let mut command = CommandWrap::with_new(&argv[0], |command| {
         command.args(&argv[1..]).current_dir(directory).env("HERMES_HOME", profile)

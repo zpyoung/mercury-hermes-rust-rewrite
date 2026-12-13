@@ -35,7 +35,7 @@ jobs:
         run: |
           tc=$(cat packaging/quirky/rust-toolchain)
           cargo "+$tc" test --locked -p hermes-engine --features quirky-managed --lib --no-fail-fast -- \
-            managed:: cron::script::tests::managed_build mcp::tests::managed_build
+            managed:: cron::script::tests::managed_build mcp::tests::managed_build plugins::managed_bridge_tests
       - name: Gateway gates, managed build
         run: |
           tc=$(cat packaging/quirky/rust-toolchain)

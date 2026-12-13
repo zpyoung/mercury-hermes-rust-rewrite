@@ -5,7 +5,9 @@
 //! installed Python Hermes agent, and never reaches the remote plugin catalog, whatever the
 //! profile's settings or installed plugins ask for. Each refused route returns an
 //! [`Unsupported`] error naming the capability, so a client sees why instead of a generic
-//! failure. Without the feature every check here is a no-op and upstream behavior is unchanged.
+//! failure. Every decision here takes whether the build is managed as an argument, and callers
+//! pass [`MANAGED`], so the standard build's tests exercise both outcomes; there, the call sites
+//! pass `false` and upstream behavior is unchanged.
 
 use std::{ffi::OsStr, fmt, path::Path};
 
@@ -85,10 +87,9 @@ impl fmt::Display for Unsupported {
 
 impl std::error::Error for Unsupported {}
 
-/// Refuse `capability` in a managed build; `Ok(())` otherwise.
-#[cfg_attr(test, mutants::skip)]
-pub fn refuse(capability: Capability) -> anyhow::Result<()> {
-    if MANAGED { Err(Unsupported(capability).into()) } else { Ok(()) }
+/// Refuse `capability` when `managed`; `Ok(())` otherwise. Callers pass [`MANAGED`].
+pub fn refuse(managed: bool, capability: Capability) -> anyhow::Result<()> {
+    if managed { Err(Unsupported(capability).into()) } else { Ok(()) }
 }
 
 /// The refused capability anywhere in `error`'s chain, for mapping to a wire error.
@@ -111,7 +112,6 @@ pub fn python_program(name: &str) -> bool {
 }
 
 /// The interpreter a script's `#!` line names, followed by its first non-option argument.
-#[cfg_attr(test, mutants::skip)]
 fn shebang(program: &Path) -> Option<(String, Option<String>)> {
     let mut head = [0u8; 256];
     let read = std::io::Read::read(&mut std::fs::File::open(program).ok()?, &mut head).ok()?;
@@ -121,10 +121,10 @@ fn shebang(program: &Path) -> Option<(String, Option<String>)> {
     Some((words.next()?.to_owned(), words.find(|word| !word.starts_with('-')).map(str::to_owned)))
 }
 
-/// Refuse, in a managed build, to start `program` with `args` when it would run Python.
-#[cfg_attr(test, mutants::skip)]
-pub fn check_program(program: impl AsRef<OsStr>, args: &[impl AsRef<OsStr>]) -> anyhow::Result<()> {
-    if !MANAGED {
+/// When `managed`, refuse to start `program` with `args` if it would run Python. Callers pass
+/// [`MANAGED`].
+pub fn check_program(managed: bool, program: impl AsRef<OsStr>, args: &[impl AsRef<OsStr>]) -> anyhow::Result<()> {
+    if !managed {
         return Ok(());
     }
     let program = Path::new(program.as_ref());
@@ -138,10 +138,9 @@ pub fn check_program(program: impl AsRef<OsStr>, args: &[impl AsRef<OsStr>]) -> 
     if python { Err(Unsupported(Capability::PythonExecution).into()) } else { Ok(()) }
 }
 
-/// The capabilities this binary refuses: all of them when managed, none otherwise.
-#[cfg_attr(test, mutants::skip)]
-pub fn refused() -> &'static [Capability] {
-    if MANAGED { &Capability::ALL } else { &[] }
+/// The capabilities a build refuses: all of them when `managed`, none otherwise.
+pub fn refused(managed: bool) -> &'static [Capability] {
+    if managed { &Capability::ALL } else { &[] }
 }
 
 #[cfg(test)]
@@ -174,19 +173,18 @@ mod tests {
         assert_eq!(unsupported(&anyhow::anyhow!("other")), None);
     }
 
-    #[cfg(feature = "quirky-managed")]
     #[test]
-    fn the_managed_build_refuses_every_capability() {
-        assert_eq!(PROFILE, "quirky-managed");
-        assert_eq!(refused(), &Capability::ALL);
+    fn a_managed_decision_refuses_every_capability_and_a_standard_one_none() {
+        assert_eq!(refused(true), &Capability::ALL);
+        assert!(refused(false).is_empty());
         for capability in Capability::ALL {
-            assert_eq!(unsupported(&refuse(capability).unwrap_err()), Some(capability));
+            assert_eq!(unsupported(&refuse(true, capability).unwrap_err()), Some(capability));
+            refuse(false, capability).unwrap();
         }
     }
 
-    #[cfg(feature = "quirky-managed")]
     #[test]
-    fn the_managed_build_refuses_python_programs_however_they_are_named() {
+    fn a_managed_decision_refuses_python_programs_however_they_are_named() {
         let dir = tempfile::tempdir().unwrap();
         let script = dir.path().join("server");
         std::fs::write(&script, "#!/usr/bin/env -S python3 -u\nprint(1)\n").unwrap();
@@ -194,24 +192,38 @@ mod tests {
         std::fs::write(&direct, "#!/opt/python/bin/python3.12 -I\n").unwrap();
         let shell = dir.path().join("shell");
         std::fs::write(&shell, "#!/bin/sh\necho python3\n").unwrap();
-        let refused = |program: &Path, args: &[&str]| unsupported(&check_program(program, args).unwrap_err());
+        let empty = dir.path().join("empty");
+        std::fs::write(&empty, "").unwrap();
+        let refused = |program: &Path, args: &[&str]| unsupported(&check_program(true, program, args).unwrap_err());
         assert_eq!(refused(Path::new("python3"), &["-m", "server"]), Some(Capability::PythonExecution));
         assert_eq!(refused(Path::new("/usr/bin/env"), &["-S", "python3", "x.py"]), Some(Capability::PythonExecution));
         assert_eq!(refused(&script, &[]), Some(Capability::PythonExecution));
         assert_eq!(refused(&direct, &[]), Some(Capability::PythonExecution));
-        check_program(&shell, &[] as &[&str]).unwrap();
-        check_program("/usr/bin/env", &["node", "server.js"]).unwrap();
-        check_program("node", &["python3"]).unwrap();
+        check_program(true, &shell, &[] as &[&str]).unwrap();
+        check_program(true, &empty, &[] as &[&str]).unwrap();
+        check_program(true, "/usr/bin/env", &["node", "server.js"]).unwrap();
+        check_program(true, "node", &["python3"]).unwrap();
+        for program in [Path::new("python3"), &script, &direct] {
+            check_program(false, program, &["-m", "server"]).unwrap();
+        }
     }
 
-    #[cfg(not(feature = "quirky-managed"))]
     #[test]
-    fn the_standard_build_refuses_nothing() {
-        check_program("python3", &["-m", "server"]).unwrap();
-        assert_eq!(PROFILE, "standard");
-        assert!(refused().is_empty());
-        for capability in Capability::ALL {
-            refuse(capability).unwrap();
-        }
+    fn a_shebang_names_its_interpreter_and_first_operand() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("s");
+        std::fs::write(&script, "#!/usr/bin/env -S -i python3 -u\nbody\n").unwrap();
+        assert_eq!(shebang(&script), Some(("/usr/bin/env".into(), Some("python3".into()))));
+        std::fs::write(&script, "#!/bin/sh\n").unwrap();
+        assert_eq!(shebang(&script), Some(("/bin/sh".into(), None)));
+        std::fs::write(&script, "echo no shebang\n").unwrap();
+        assert_eq!(shebang(&script), None);
+        assert_eq!(shebang(&dir.path().join("missing")), None);
+    }
+
+    #[test]
+    fn this_build_reports_its_profile() {
+        assert_eq!(PROFILE, if cfg!(feature = "quirky-managed") { "quirky-managed" } else { "standard" });
+        assert_eq!(MANAGED, cfg!(feature = "quirky-managed"));
     }
 }

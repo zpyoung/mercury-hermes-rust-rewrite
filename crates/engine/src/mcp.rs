@@ -112,7 +112,7 @@ impl Mcp {
     }
 
     async fn open_stdio(spec: Stdio, prefix: &str, admission: Option<PluginAdmission>) -> Result<Self> {
-        crate::managed::check_program(&spec.command, &spec.args)?;
+        crate::managed::check_program(crate::managed::MANAGED, &spec.command, &spec.args)?;
         let mut command = tokio::process::Command::new(&spec.command);
         command.args(&spec.args).envs(spec.env.iter().map(|(k, v)| (k, v))).current_dir(&spec.cwd)
             .env_remove(crate::cliproxyapi::SETTINGS_ENV)

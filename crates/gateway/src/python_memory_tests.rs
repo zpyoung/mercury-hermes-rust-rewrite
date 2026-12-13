@@ -496,6 +496,12 @@ async fn restart_delivers_a_committed_pending_handoff_once() {
     model.abort();
 }
 
+#[test]
+fn a_managed_build_names_the_refused_memory_capability() {
+    let reason = managed_memory_refusal();
+    assert!(reason.starts_with("unsupported_capability: python_memory"), "{reason}");
+}
+
 #[cfg(feature = "quirky-managed")]
 #[path = "managed_build_tests.rs"]
 mod managed_build;
