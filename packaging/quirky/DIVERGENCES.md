@@ -42,6 +42,7 @@ Owner controls for notes memory (`memory-notes-v1`) and reviewed skills (`skill-
 - `crates/gateway/src/notes_memory.rs`, `crates/gateway/src/skill_reviews.rs`, `crates/gateway/src/profile_memory.rs`: the private `memory.notes.*`, `skill.export` and `skill.import` methods, stale fields on `skill.review.*`, and the per-turn notes binding.
 - `crates/gateway/src/stock_plugins.rs`, `crates/gateway/src/native_command_runner.rs`: the managed build mounts no memory plugin (`reliquary_memory`) and refuses `/learn` and `/refine` (`unmetered_skill_drafting`). `methods.rs` and `python_memory.rs`, listed above, refuse `reliquary` and `skill.curator.consolidate` the same way.
 - `crates/gateway/tests/native_memory.rs`: two independent owners against a loopback model, through restart, correction, forgetting, stale reviews, pinning, rollback, transfer and denied tools.
+- `crates/engine/src/skill_usage_tests.rs`: upstream's skill read tests, moved unchanged out of `crates/engine/src/lib.rs` to keep that file under the repository's 2,000-line limit.
 - `.github/workflows/native-memory.yml`: the native memory workflow for its own branches.
 
 ## Packaging and verification
