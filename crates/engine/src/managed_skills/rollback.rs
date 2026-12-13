@@ -24,7 +24,7 @@ pub(super) fn keep_files(
 }
 
 /// The files `name` held at `revision`, if a copy from then or before it is kept.
-fn files_at(
+pub(super) fn files_at(
     db: &Connection,
     name: &str,
     revision: u64,

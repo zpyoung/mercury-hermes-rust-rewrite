@@ -94,6 +94,7 @@ impl Shared {
             return Ok(reply(action, args, result));
         }
         if matches!(action, Action::Learn | Action::Refine) {
+            super::methods::drafting_refusal(hermes_engine::managed::MANAGED)?;
             let session =
                 session.ok_or_else(|| RpcError::invalid("An attached conversation is required"))?;
             let result = self

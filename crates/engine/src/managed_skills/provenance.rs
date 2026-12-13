@@ -17,6 +17,8 @@ pub enum ProposalOrigin {
     UserTaught,
     Refined,
     Consolidation,
+    /// Staged from a skill another profile exported.
+    Imported,
 }
 
 impl ProposalOrigin {
@@ -26,6 +28,7 @@ impl ProposalOrigin {
             Self::UserTaught => "user_taught",
             Self::Refined => "refined",
             Self::Consolidation => "consolidation",
+            Self::Imported => "imported",
         }
     }
 }

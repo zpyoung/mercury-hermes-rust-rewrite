@@ -1,0 +1,59 @@
+name: Native memory
+# Proof for native notes memory (memory-notes-v1), turn-pinned and transferable reviewed skills
+# (skill-transfer-v1) and their managed-build refusals, on Apple Silicon. Every model and
+# provider is a loopback fixture; no credential or paid route is used.
+on:
+  push:
+    branches: ['mercury/1004-*']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: native-memory-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  test:
+    runs-on: macos-15
+    timeout-minutes: 170
+    env:
+      CARGO_INCREMENTAL: 0
+      CARGO_TERM_COLOR: never
+    steps:
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup update stable && rustup component add clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: native-memory
+      - name: Record the toolchain and commit
+        run: |
+          {
+            echo "commit: $GITHUB_SHA"
+            rustc --version
+            cargo --version
+            sw_vers
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Engine notes, skill pins, review freshness and transfer
+        run: cargo test --locked -p hermes-engine --lib --no-fail-fast -- memory:: managed_skills managed_skill_tool managed::
+      - name: Gateway notes, review and refusal methods
+        run: |
+          cargo test --locked -p hermes-gateway-core --lib --no-fail-fast -- \
+            notes_memory skill_reviews methods::tests stock_plugins python_memory::only_a_managed_build
+      - name: Two independent owners, restart, pinning, transfer and denied tools
+        run: cargo test --locked -p hermes-gateway --test native_memory --no-fail-fast -- --nocapture
+      - name: Gateway suites at the changed boundary
+        if: ${{ !cancelled() }}
+        run: cargo test --locked -p hermes-gateway --no-fail-fast --test managed_skills --test skill_commands --test skill_consolidation --test session_policy
+      - name: Engine turn suite
+        if: ${{ !cancelled() }}
+        run: cargo test --locked -p hermes-engine --test turn --no-fail-fast
+      - name: Managed build refusals
+        if: ${{ !cancelled() }}
+        run: |
+          cargo test --locked -p hermes-engine --features quirky-managed --lib --no-fail-fast -- managed::
+          cargo test --locked -p hermes-gateway-core --features quirky-managed --lib --no-fail-fast -- \
+            managed_build stock_plugins python_memory::only_a_managed_build methods::tests::only_a_managed_build
+      - name: Clippy correctness and suspicious lints
+        if: ${{ !cancelled() }}
+        run: cargo clippy --locked -p hermes-engine -p hermes-gateway-core -p hermes-gateway --all-targets -- -A clippy::all -D clippy::correctness -D clippy::suspicious

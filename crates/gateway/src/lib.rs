@@ -30,6 +30,7 @@ mod skill_commands;
 mod skill_consolidation;
 mod skill_curator;
 mod skill_reviews;
+mod notes_memory;
 mod tls;
 
 pub use tls::TlsConfig;
@@ -105,7 +106,7 @@ use tokio::{
 use uuid::Uuid;
 
 const PROTOCOL: &str = "hermes-gateway-v1";
-const RUNTIME_CAPABILITIES: &[&str] = &["session-authority-v1", "rust-engine-subset-v1", "event-replay-v1", "session-recovery-v1", "execution-policy-v1"];
+const RUNTIME_CAPABILITIES: &[&str] = &["session-authority-v1", "rust-engine-subset-v1", "event-replay-v1", "session-recovery-v1", "execution-policy-v1", "skill-transfer-v1", "memory-notes-v1"];
 const TICKET_PREFIX: &str = "hermes-gateway-ticket.";
 const TICKET_TTL: Duration = Duration::from_secs(30);
 const MAX_SESSIONS: usize = 64;

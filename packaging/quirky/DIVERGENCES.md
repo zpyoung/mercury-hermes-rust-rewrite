@@ -33,6 +33,17 @@ The `execution-policy-v1` contract, merged from the fork's policy work. The mana
 - `crates/gateway/tests/session_policy.rs`, `crates/gateway/tests/fixtures/execution-policy-v1.json`: the contract tests and conformance vectors.
 - `.github/workflows/execution-policy.yml`: the policy workflow for its own branches.
 
+## Native memory and reviewed skills
+
+Owner controls for notes memory (`memory-notes-v1`) and reviewed skills (`skill-transfer-v1`), for Avatar and Bots running as independent owners. Upstream behavior is unchanged except where listed.
+
+- `crates/engine/src/memory.rs`, `crates/engine/src/memory/admin.rs`, `crates/engine/src/memory/admin/tests.rs`, `crates/engine/src/memory/sources.rs`: note attribution and revisions beside each notes file, host-written project notes, and the notes generation that makes an open conversation reload after a host change. The Markdown format and the model's `memory` tool are upstream's.
+- `crates/engine/src/managed_skills.rs`, `crates/engine/src/managed_skills/pins.rs`, `crates/engine/src/managed_skills/pins/tests.rs`, `crates/engine/src/managed_skills/freshness.rs`, `crates/engine/src/managed_skills/transfer.rs`, `crates/engine/src/managed_skills/transfer/tests.rs`, `crates/engine/src/managed_skills/provenance.rs`, `crates/engine/src/managed_skills/rollback.rs`, `crates/engine/src/managed_skill_tool.rs`: turn-pinned skill reads, stale review state, and export and fenced import of an approved revision.
+- `crates/gateway/src/notes_memory.rs`, `crates/gateway/src/skill_reviews.rs`, `crates/gateway/src/profile_memory.rs`: the private `memory.notes.*`, `skill.export` and `skill.import` methods, stale fields on `skill.review.*`, and the per-turn notes binding.
+- `crates/gateway/src/stock_plugins.rs`, `crates/gateway/src/native_command_runner.rs`: the managed build mounts no memory plugin (`reliquary_memory`) and refuses `/learn` and `/refine` (`unmetered_skill_drafting`). `methods.rs` and `python_memory.rs`, listed above, refuse `reliquary` and `skill.curator.consolidate` the same way.
+- `crates/gateway/tests/native_memory.rs`: two independent owners against a loopback model, through restart, correction, forgetting, stale reviews, pinning, rollback, transfer and denied tools.
+- `.github/workflows/native-memory.yml`: the native memory workflow for its own branches.
+
 ## Packaging and verification
 
 - `packaging/quirky/`: the build entrypoint, toolchain and compatibility pins, notice staging, manifest writer, package and signature verifiers, refusal cases, divergence and rollback checks, and this file.

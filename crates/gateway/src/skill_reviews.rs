@@ -1,7 +1,7 @@
 //! Private managed-skill reviews, learning data, and curation controls.
 use super::*;
 use hermes_engine::{
-    managed_skills::{CuratorPolicy, SkillConflict, SkillRequestConflict, Store},
+    managed_skills::{CuratorPolicy, SkillConflict, SkillRequestConflict, SkillTransfer, Store, TransferRefusal},
     skill_catalog,
 };
 
@@ -62,12 +62,30 @@ impl Shared {
             };
             let store = Store::new(&root);
             match method.as_str() {
-                "skill.review.list" => {
-                    render(store.reviews().map(|reviews| json!({"reviews":reviews})))
-                }
-                "skill.review.get" => {
-                    render(store.review(required_string(&params, "proposal_id")?))
-                }
+                "skill.review.list" => render(store.pending_review_states().map(|reviews| {
+                    let reviews: Vec<_> = reviews
+                        .into_iter()
+                        .map(|(review, stale)| {
+                            let mut row = json!(review);
+                            row["stale"] = json!(stale);
+                            row
+                        })
+                        .collect();
+                    json!({"reviews":reviews})
+                })),
+                "skill.review.get" => render(
+                    store.review_against_current(required_string(&params, "proposal_id")?).map(|(review, stale, current)| {
+                        let mut value = json!(review);
+                        value["stale"] = json!(stale);
+                        if let Some(changes) = value["changes"].as_array_mut() {
+                            for change in changes {
+                                let name = change["name"].as_str().unwrap_or_default();
+                                change["current_revision"] = json!(current.get(name).copied().flatten());
+                            }
+                        }
+                        value
+                    }),
+                ),
                 "skill.review.approve" | "skill.review.reject" => render(store.resolve(
                     required_string(&params, "proposal_id")?,
                     required_string(&params, "expected_revision")?,
@@ -79,6 +97,26 @@ impl Shared {
                         .as_bool()
                         .ok_or_else(|| RpcError::invalid("protected must be a boolean"))?;
                     render(store.set_protected(name, expected_revision(&params)?, protected))
+                }
+                "skill.export" => render(store.export_skill(required_string(&params, "name")?, expected_revision(&params)?)),
+                "skill.import" => {
+                    let transfer: SkillTransfer = serde_json::from_value(params["payload"].clone())
+                        .map_err(|error| RpcError::invalid(format!("Invalid skill payload: {error}")))?;
+                    let base = match params.get("expected_revision") {
+                        Some(Value::Null) => None,
+                        Some(_) => Some(expected_revision(&params)?),
+                        None => return Err(RpcError::invalid("expected_revision must be null or a skill revision")),
+                    };
+                    let request_id = required_string(&params, "request_id")?;
+                    if request_id.len() > 256 {
+                        return Err(RpcError::invalid("request_id must contain 1–256 bytes"));
+                    }
+                    let key = skill_commands::fingerprint("skill.import", request_id);
+                    let input = json!({"payload":transfer, "expected_revision":base}).to_string();
+                    let review = store
+                        .import_skill(&key, &skill_commands::fingerprint("skill.import.payload", &input), &transfer, base)
+                        .map_err(review_error)?;
+                    Ok(json!({"status":review.status, "review":review}))
                 }
                 "skill.rollback" => {
                     let revision = params["revision"]
@@ -176,6 +214,9 @@ fn render<T: Serialize>(result: Result<T>) -> RpcResult {
 pub(super) fn review_error(error: anyhow::Error) -> RpcError {
     if error.is::<SkillRequestConflict>() {
         return RpcError::new(4001, "admission_conflict", error.to_string());
+    }
+    if let Some(refusal) = error.downcast_ref::<TransferRefusal>() {
+        return RpcError::new(4001, refusal.reason(), refusal.to_string());
     }
     match error.downcast_ref::<SkillConflict>() {
         Some(SkillConflict::StaleRevision) => {

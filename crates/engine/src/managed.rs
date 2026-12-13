@@ -35,11 +35,17 @@ pub enum Capability {
     /// A plugin, MCP or scheduled-job process that is a Python interpreter, a Python package tool
     /// or the Hermes Python host, named directly, through `env` or by a script's `#!` line.
     PythonExecution,
+    /// Mounting or enrolling Reliquary memory. Its background processing calls models outside a
+    /// granted turn, and removal from its derived indexes is not qualified for this build.
+    ReliquaryMemory,
+    /// `/learn`, `/refine` and model-assisted consolidation, which call the model outside a
+    /// granted turn. Learning goes through a turn granted `skill_manage` or `skill.import`.
+    UnmeteredSkillDrafting,
 }
 
 impl Capability {
     /// Every capability the managed build refuses, in a stable order.
-    pub const ALL: [Capability; 7] = [
+    pub const ALL: [Capability; 9] = [
         Capability::PythonPlugins,
         Capability::PythonMemory,
         Capability::PythonCronScripts,
@@ -47,6 +53,8 @@ impl Capability {
         Capability::PluginAutoUpdate,
         Capability::PluginCatalog,
         Capability::PythonExecution,
+        Capability::ReliquaryMemory,
+        Capability::UnmeteredSkillDrafting,
     ];
 
     /// Stable identifier used in errors, `runtime.describe` and the release manifest.
@@ -59,6 +67,8 @@ impl Capability {
             Capability::PluginAutoUpdate => "plugin_auto_update",
             Capability::PluginCatalog => "plugin_catalog",
             Capability::PythonExecution => "python_execution",
+            Capability::ReliquaryMemory => "reliquary_memory",
+            Capability::UnmeteredSkillDrafting => "unmetered_skill_drafting",
         }
     }
 }
@@ -140,7 +150,7 @@ mod tests {
     fn identifiers_are_unique_and_stable() {
         let ids: Vec<_> = Capability::ALL.iter().map(|c| c.id()).collect();
         assert_eq!(ids, ["python_plugins", "python_memory", "python_cron_scripts", "python_host_discovery",
-            "plugin_auto_update", "plugin_catalog", "python_execution"]);
+            "plugin_auto_update", "plugin_catalog", "python_execution", "reliquary_memory", "unmetered_skill_drafting"]);
     }
 
     #[test]

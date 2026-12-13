@@ -140,6 +140,9 @@ pub struct TurnControls {
     pub delegate_wire: Option<crate::cliproxyapi::Wire>,
     /// The host-issued binding this turn runs under; present, unlisted tools are neither offered nor run.
     pub execution_policy: Option<execution_policy::PolicyBinding>,
+    /// Managed skill revisions this turn reads. A delegated child receives its parent's; a turn
+    /// without them records the active revisions when it starts.
+    pub skill_pins: Option<Arc<managed_skills::TurnPins>>,
 }
 
 impl TurnControls {
@@ -373,6 +376,11 @@ impl Session {
         self.memory_retention = retention;
     }
     pub fn clear_native_query(&mut self) { self.native_query = None; self.native_ego = None; self.memory_retention = None; }
+    /// Attribute approved note writes to `session_id` and add the notes of the project the host
+    /// assigned this conversation.
+    pub fn bind_notes(&mut self, session_id: &str, project_id: Option<&str>) {
+        if let Some(memory) = &mut self.memory { memory.bind(Some(session_id), project_id); }
+    }
     /// Use the profile gateway's shared plugin activations.
     pub fn set_plugin_runtime(&mut self, runtime: Arc<plugins::PluginRuntime>) {
         self.plugin_runtime = Some(runtime);
@@ -576,6 +584,9 @@ impl Session {
             if save_terminal { self.publish(&events, controls.defer_history())?; }
             return Ok(());
         }
+        let skill_pins = controls.skill_pins.clone().unwrap_or_else(|| {
+            Arc::new(managed_skills::TurnPins::capture(&managed_skills::Store::new(&self.profile_root)))
+        });
         let result = hosted_effects::drive(controls.hosted_lease_expires_at_ms, &cancel, async {
             hosted_effects::check()?;
             let original = config.clone();
@@ -656,6 +667,7 @@ impl Session {
             let model_turn = Box::pin(self.run_model(
                 index, provider, fallbacks, tried, python_memory, &events, &cancel, &controls,
             ));
+            let model_turn = managed_skills::scope_pins(Some(skill_pins.clone()), model_turn);
             plugin_worker::scope_route(route, execution_policy::scope(controls.execution_policy.clone(), model_turn)).await
         }).await;
         let result = match result {
@@ -1414,6 +1426,7 @@ impl Session {
                         grant: self.delegation_grant.clone(),
                         unattended: controls.unattended || self.scheduled,
                         policy: controls.execution_policy.clone(),
+                        skill_pins: managed_skills::current_pins(),
                     };
                     let value = subagents::delegate(args, parent, events.clone(), cancel.clone()).await;
                     (true, value.to_string())

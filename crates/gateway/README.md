@@ -471,6 +471,20 @@ Run `hermes-gateway gateway skills --help` for rejection and protection commands
 
 Use the private profile client to review a proposal. `skill.review.list` lists pending proposals, and `skill.review.get` takes a `proposal_id` and returns the exact file and state changes. Send its `proposal_id` and the returned `revision` as `expected_revision` to `skill.review.approve` or `skill.review.reject`. Approval applies the entire batch while every target still matches its reviewed base revision.
 
+Each listed review carries `stale`, true once a skill it changes has moved off its base revision or a skill it creates already exists. `skill.review.get` also adds `current_revision` to every change, `null` when the skill doesn't exist. Approving a stale review fails with `stale_skill_revision`; reject it and review the replacement.
+
+A turn reads the managed skills it started with. When it starts it records the revision of every active managed skill, and `skill_view` in that turn and in the children it delegates to returns those revisions' files, even if a review is approved, a rollback lands or the skill is archived meanwhile. A skill approved after the turn started is not visible to it, and `skills_list` lists the pinned revisions. A read the kept revision copies can't serve fails with `skill_changed`. `skill_manage` reads the current library, because a proposal must name the current revision.
+
+### Share a reviewed skill with another profile
+
+Profiles that run as independent owners exchange a skill through the host, with `skill-transfer-v1`, which `runtime.describe` lists in `capabilities`. Both methods take the private profile client.
+
+`skill.export {name, expected_revision}` returns the active revision as a payload: `format` (`mercury-skill-v1`), `name`, `description`, `files`, `files_digest` and `provenance {source_revision}`. `files_digest` is `sha256:<hex>` over the canonical JSON of `{description, files, name}` with sorted keys. The payload has no conversation, session ID, credential, tool grant, pin or curation state. A different current revision fails with `stale_skill_revision`.
+
+`skill.import {payload, expected_revision, request_id}` stages the payload as a pending review on the destination owner: `expected_revision: null` creates the skill and fails if it exists, a number replaces the files of that exact destination revision. It returns `{status, review}`; nothing activates until `skill.review.approve`. The same `request_id` with the same payload and `expected_revision` returns the original review, anything else under that ID is `admission_conflict`. The approved revision's origin is `imported`.
+
+Both directions refuse, with these `data.reason` values: `unsupported_skill_format`, `skill_digest_mismatch`, `invalid_skill_path` (outside `SKILL.md`, `references/`, `templates/`, `scripts/` or `assets/`, or differing from another path only by case), `skill_description_mismatch` (not the description `SKILL.md` declares), `executable_skill_content` (any extension other than `.md`, `.markdown`, `.txt`, `.json`, `.yaml`, `.yml`, `.toml`, `.csv` or `.tsv`, a `#!` first line, or a NUL byte), `skill_grant_refused` (`allowed-tools`, `allowed_tools`, `tools` or `permissions` in the `SKILL.md` frontmatter) and `skill_credential_refused`. A skill never brings tool access with it: the destination session's execution policy alone decides what runs.
+
 `skill.protect` takes a skill `name`, its numeric `expected_revision`, and a boolean `protected`. `skill.rollback` takes a skill `name` and an earlier numeric `revision`, and returns the pending review. These methods default to the gateway's profile and accept an owned `bot` name to select that bot's profile. The profile database retains approved skills, pending proposals and a bounded history of settled reviews.
 
 ## Headless Telegram
@@ -522,7 +536,25 @@ Choose a provider in Desktop under **Settings → Memory & Context**, or set `me
 | `external` | Expose the designated external provider's MCP tools to the agent. Configure the HTTP MCP endpoint under **Capabilities → Connectors**, select **Use as external memory provider**, and enable memory and MCP tools. The provider defines its tools and storage behavior. |
 | `off` | Disable native capture, memory tools, Markdown note injection, and the designated external memory connector. Other configured tools keep their own settings. |
 
-A [Quirky managed build](../../docs/quirky-managed-build.md) (`--features quirky-managed`) refuses `plugin:<id>` providers with `unsupported_capability` and reports them as `unsupported` in `memory.providers`.
+A [Quirky managed build](../../docs/quirky-managed-build.md) (`--features quirky-managed`) refuses `plugin:<id>` providers with `unsupported_capability` and reports them as `unsupported` in `memory.providers`. It also refuses `reliquary` (`reliquary_memory`), lists it as `unsupported` and never mounts or enrolls it, so `auto` uses the notes.
+
+### Notes scopes, attribution and owner controls
+
+The notes provider keeps the identity notes in `memories/MEMORY.md` and `USER.md` and a project's notes in `memories/projects/<project_id>/MEMORY.md`. The model's `memory` tool writes identity notes only. Project notes are written by the host and join only the conversations the host created in that project (`session.create` with `project_id`), as data after the user's message. Profiles that run as separate owners share nothing.
+
+Every note has an ID, `sha256:<hex>` of its text, and an attribution in `<file>.sources.json` beside it: `origin` `agent` with the `session_id` whose approved `memory` call wrote it, `host`, or `unknown` for text edited into the file by hand. Each notes file also has a `revision` that every saved change advances. The private profile client manages notes with `memory-notes-v1`, which `runtime.describe` lists in `capabilities`:
+
+| Method | Params | Result |
+| --- | --- | --- |
+| `memory.notes.list` | `{target, project_id?}` | `{target, project_id, revision, entries:[{id, text, origin, session_id?, recorded_ms?}]}` |
+| `memory.notes.add` | `{target, project_id?, text}` | `{entry, revision}` |
+| `memory.notes.correct` | `{target, project_id?, entry_id, expected_revision, text}` | `{entry, replaced, revision}` |
+| `memory.notes.forget` | `{target, project_id?, entry_id, expected_revision}` | `{forgotten, backups_removed, revision, retained}` |
+| `memory.notes.export` | `{scopes:[{target, project_id?}]}` or `{all: true}` | `{format: "mercury-notes-v1", scopes:[...]}` |
+
+`target` is `memory`, `user` or `project`; a `project_id` must name a project in this profile's catalog (`project_not_found` otherwise). A correction or forget whose `expected_revision` is not the file's current one, or whose entry is gone, fails with `stale_note`, so a note deleted and written again can't be changed by a request made before. Text over the configured limit fails with `notes_full`; empty text, the `§` delimiter, an official threat pattern or a credential shape fails with `invalid_note`.
+
+A host change advances the profile's notes generation, and an open conversation reloads its notes before its next turn. The model's own writes keep upstream behavior and reach the next conversation. Forgetting removes the note, its attribution and every `<file>.bak.*` drift backup that holds it. It does not reach copies the profile keeps for other purposes, which `retained` lists: conversation transcripts and session exports keep earlier `memory` calls and their results, the session search index mirrors transcripts, and native profile backups already written hold `MEMORY.md` and `USER.md` as they were. Delete or rewind those conversations and replace those backups to remove them. Notes have no embeddings or other derived index.
 
 Gateway and Desktop include the Reliquary stock plugin by default. Desktop lists it under **Capabilities → Plugins**. To build without it, pass `--no-default-features` to `cargo build -p hermes-gateway` or `cargo build -p hermes-desktop`. An explicit `reliquary` selection reports that the provider is unavailable in those builds. Reliquary's MPL-2.0 license and corresponding source links are recorded in [`RELIQUARY-NOTICE`](../../RELIQUARY-NOTICE) and packaged with official releases.
 

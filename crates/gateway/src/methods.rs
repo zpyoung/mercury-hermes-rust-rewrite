@@ -29,6 +29,11 @@ pub(super) const METHODS: &[&str] = &[
     "insights.get",
     "llm.oneshot",
     "mcp.servers.list",
+    "memory.notes.add",
+    "memory.notes.correct",
+    "memory.notes.export",
+    "memory.notes.forget",
+    "memory.notes.list",
     "model.options",
     "onboarding.state",
     "plugins.list",
@@ -63,6 +68,8 @@ pub(super) const METHODS: &[&str] = &[
     "skill.curator.restore",
     "skill.curator.resume",
     "skill.curator.status",
+    "skill.export",
+    "skill.import",
     "skill.learning.graph",
     "skill.protect",
     "skill.review.approve",
@@ -87,6 +94,8 @@ const PRIVATE: &[&str] = &[
     "free_tier.provision", "free_tier.ack_notice", "free_tier.challenge_result",
     "display.install", "display.lease.acquire", "display.lease.release", "display.start", "display.stop", "display.thumbnail",
     "skill.protect", "skill.review.approve", "skill.review.get", "skill.review.list", "skill.review.reject", "skill.rollback",
+    "skill.export", "skill.import",
+    "memory.notes.add", "memory.notes.correct", "memory.notes.export", "memory.notes.forget", "memory.notes.list",
 ];
 
 /// Settings keys a member peer may read, mirroring the `config.show` member filter.
@@ -136,8 +145,15 @@ fn setting_refusal(managed: bool, key: &str, value: &Value) -> Option<hermes_eng
     match key {
         "plugin_auto_update" if managed && value.as_bool() == Some(true) => Some(Capability::PluginAutoUpdate),
         "memory_provider" if managed && plugin_memory => Some(Capability::PythonMemory),
+        "memory_provider" if managed && value.as_str() == Some("reliquary") => Some(Capability::ReliquaryMemory),
         _ => None,
     }
+}
+
+/// Refuse a draft that calls the model outside a granted turn in a managed build.
+pub(super) fn drafting_refusal(managed: bool) -> std::result::Result<(), RpcError> {
+    hermes_engine::managed::refuse(managed, hermes_engine::managed::Capability::UnmeteredSkillDrafting)
+        .map_err(|_| RpcError::capability(hermes_engine::managed::Capability::UnmeteredSkillDrafting))
 }
 
 impl Shared {
@@ -812,8 +828,13 @@ impl Shared {
             }
             "command.complete" => self.command_complete(params, peer).await,
             "command.resolve" => self.command_resolve(params, peer).await,
-            "skill.curator.consolidate" => self.consolidate_skills(params).await,
+            "skill.curator.consolidate" => {
+                drafting_refusal(hermes_engine::managed::MANAGED)?;
+                self.consolidate_skills(params).await
+            }
+            method if super::notes_memory::METHODS.contains(&method) => self.notes_memory(method, params).await,
             "skill.protect" | "skill.review.approve" | "skill.review.get" | "skill.review.list" | "skill.review.reject"
+            | "skill.export" | "skill.import"
             | "skill.rollback" | "skill.curator.configure" | "skill.curator.pause" | "skill.curator.pin" | "skill.curator.restore"
             | "skill.curator.resume" | "skill.curator.status" | "skill.learning.graph" => {
                 self.skill_review(method, params).await
@@ -1195,6 +1216,11 @@ mod tests {
         assert_eq!(setting_refusal(true, "approval_mode", &json!("plugin:x")), None);
         assert_eq!(setting_refusal(false, "plugin_auto_update", &json!(true)), None);
         assert_eq!(setting_refusal(false, "memory_provider", &json!("plugin:x")), None);
+        assert_eq!(setting_refusal(true, "memory_provider", &json!("reliquary")), Some(Capability::ReliquaryMemory));
+        assert_eq!(setting_refusal(false, "memory_provider", &json!("reliquary")), None);
+        assert_eq!(setting_refusal(true, "approval_mode", &json!("reliquary")), None);
+        assert_eq!(drafting_refusal(true).unwrap_err().data["capability"], "unmetered_skill_drafting");
+        assert!(drafting_refusal(false).is_ok());
     }
 
     #[tokio::test]
@@ -1639,10 +1665,10 @@ mod tests {
             call("skill.review.list", json!({})).await.unwrap()["reviews"][0]["id"],
             review.id
         );
-        assert_eq!(
-            call("skill.review.get", json!({"proposal_id":review.id})).await.unwrap()["revision"],
-            review.revision
-        );
+        assert_eq!(call("skill.review.list", json!({})).await.unwrap()["reviews"][0]["stale"], false);
+        let fetched = call("skill.review.get", json!({"proposal_id":review.id})).await.unwrap();
+        assert_eq!(fetched["revision"], review.revision);
+        assert_eq!((fetched["stale"].clone(), fetched["changes"][0]["current_revision"].clone()), (json!(false), Value::Null));
         let decision = json!({"proposal_id":review.id,"expected_revision":review.revision});
         assert_eq!(call("skill.review.approve", decision).await.unwrap()["status"], "approved");
         let protection = json!({"name":"method-fixture","expected_revision":1,"protected":true});

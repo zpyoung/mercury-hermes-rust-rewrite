@@ -446,6 +446,7 @@ impl Selected {
         admission: &mut Receipt,
     ) {
         let summary = lock(&session.summary).clone();
+        target.bind_notes(&summary.id, summary.project_id.as_deref());
         // Require consent both when the client submits and when its turn runs.
         admission.ordinary_chat &= self.native();
         let query = self.native.as_ref().and_then(|memory| {
