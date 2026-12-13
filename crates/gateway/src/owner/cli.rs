@@ -212,10 +212,12 @@ pub async fn serve(
 async fn control(command: &str, mut args: impl Iterator<Item = String>) -> Result<()> {
     let drain = command == "drain";
     let mut root = None;
+    let mut host_key = None;
     let mut grace = crate::drain::DEFAULT_GRACE;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--data-dir" => root = Some(PathBuf::from(args.next().context("--data-dir requires a path")?)),
+            "--host-key-stdin" => host_key = Some(crate::HostKey::from_stdin()?),
             "--grace-seconds" if drain => {
                 let seconds = args.next().context("--grace-seconds requires a duration")?
                     .parse().context("Invalid grace period")?;
@@ -224,14 +226,17 @@ async fn control(command: &str, mut args: impl Iterator<Item = String>) -> Resul
             }
             "--help" | "-h" => {
                 let options = if drain { " [--grace-seconds 0-60]" } else { "" };
-                println!("hermes-gateway gateway {command} [--data-dir PATH]{options}");
+                println!("hermes-gateway gateway {command} [--data-dir PATH] [--host-key-stdin]{options}");
                 return Ok(());
             }
             _ => bail!("Unknown {command} option {arg}. Use --help"),
         }
     }
     let root = match root { Some(root) => root, None => Session::default_dir()? };
-    let owner = discover(&root).await?.context("No gateway owns this profile")?;
+    let mut owner = discover(&root).await?.context("No gateway owns this profile")?;
+    if let Some(key) = host_key {
+        owner = owner.with_host_key(key);
+    }
     if drain {
         owner.drain(grace).await?;
         println!("Gateway stopped and released the profile");

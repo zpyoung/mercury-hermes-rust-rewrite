@@ -304,7 +304,7 @@ impl Gateway {
 
     /// Stop the owner and return everything it printed.
     async fn stop(mut self) -> String {
-        owner::discover(&self.home).await.unwrap().unwrap().stop().await.unwrap();
+        owner::discover(&self.home).await.unwrap().unwrap().with_host_key(HostKey::new(HOST_KEY).unwrap()).stop().await.unwrap();
         let exit = timeout(Duration::from_secs(30), self.process.wait()).await.expect("gateway did not exit").unwrap();
         assert!(exit.success());
         timeout(Duration::from_secs(10), self.output).await.expect("gateway output stayed open").unwrap()
@@ -550,6 +550,15 @@ async fn required_mode_fails_closed_for_ambient_clients_invalidation_jobs_and_re
     // Nothing ambient gets in: not the control socket without the key, not the saved token.
     let keyless = gateway.keyless_host().await;
     assert!(keyless.as_ref().is_err_and(|error| format!("{error:#}").contains("host_key_required")), "{keyless:?}");
+    // Nor can it stop or drain the owner; the owner keeps admitting work afterwards.
+    let anonymous = owner::discover(home.path()).await.unwrap().unwrap();
+    let stopped = anonymous.stop().await;
+    assert!(stopped.as_ref().is_err_and(|error| format!("{error:#}").contains("host_key_required")), "{stopped:?}");
+    let drained = anonymous.drain(Duration::from_secs(1)).await;
+    assert!(drained.as_ref().is_err_and(|error| format!("{error:#}").contains("host_key_required")), "{drained:?}");
+    let readiness = anonymous.readiness().await.unwrap();
+    assert_eq!(readiness["accepting_work"], true, "{readiness}");
+    assert_eq!(owner::discover(home.path()).await.unwrap().unwrap().instance_id(), anonymous.instance_id());
     let saved_token = GatewayClient::new(ClientOptions::default());
     assert!(saved_token.connect_native(&gateway.http_url(), TOKEN).await.is_err(), "the saved gateway token still opened a socket");
     saved_token.close();

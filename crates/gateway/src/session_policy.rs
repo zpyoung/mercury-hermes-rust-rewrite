@@ -83,10 +83,13 @@ impl std::fmt::Debug for HostKey {
     }
 }
 
-/// Control-socket verbs that hand out authority: tickets, the gateway token and provider changes.
+/// Control-socket verbs that hand out authority or change the owner's lifecycle: tickets,
+/// the gateway token, provider changes, stop and drain. Identity, profile resolution and the
+/// read-only readiness snapshot stay open, because bind diagnostics use them to name a holder.
 pub(crate) fn control_needs_host_key(verb: &str) -> bool {
     matches!(verb, "session-ticket" | "rust.scoped-session-ticket" | "rust.peer-session-ticket"
-        | "rust.hosted-room-ticket" | "rust.local-token" | "rust.configure-provider")
+        | "rust.hosted-room-ticket" | "rust.local-token" | "rust.configure-provider"
+        | "rust.stop" | "rust.drain")
 }
 
 /// Methods of the extension, advertised only where the caller may use them.
@@ -301,5 +304,20 @@ mod tests {
         assert_eq!(crate::permissions::operation("session.policy.get"), Some(crate::permissions::SessionOperation::Read));
         assert_eq!(ExecutionPolicyMode::default(), ExecutionPolicyMode::Optional);
         assert!(ExecutionPolicyMode::Required > ExecutionPolicyMode::Optional);
+    }
+
+    #[test]
+    fn the_host_key_guards_authority_and_lifecycle_verbs_only() {
+        for verb in ["session-ticket", "rust.scoped-session-ticket", "rust.peer-session-ticket", "rust.hosted-room-ticket",
+            "rust.local-token", "rust.configure-provider", "rust.stop", "rust.drain"] {
+            assert!(control_needs_host_key(verb), "{verb}");
+        }
+        for verb in ["identify", "resolve-profile", "rust.readiness", "unknown"] {
+            assert!(!control_needs_host_key(verb), "{verb}");
+        }
+        let key = HostKey::new("k".repeat(32)).unwrap();
+        assert!(key.matches(&"k".repeat(32)) && !key.matches(&"k".repeat(31)) && !key.matches(""));
+        assert_eq!(format!("{key:?}"), "HostKey(..)");
+        assert!(HostKey::new("short").is_err() && HostKey::new(format!("{} x", "k".repeat(32))).is_err());
     }
 }
