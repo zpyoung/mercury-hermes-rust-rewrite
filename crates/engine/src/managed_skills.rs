@@ -30,6 +30,7 @@ mod rollback;
 mod transfer;
 
 pub use curation::{CuratorPolicy, CuratorStatus};
+pub use freshness::ReviewState;
 pub use pins::{SKILL_CHANGED, TurnPins};
 pub use transfer::{SkillTransfer, TRANSFER_FORMAT, TransferProvenance, TransferRefusal, files_digest};
 pub(crate) use pins::{current as current_pins, scope as scope_pins};

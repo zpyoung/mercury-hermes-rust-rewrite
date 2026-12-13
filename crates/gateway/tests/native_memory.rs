@@ -431,6 +431,7 @@ async fn a_reviewed_skill_is_staled_replaced_pinned_restored_and_shared_without_
     let original = review_for(&host, "Version two.\\n").await;
     let replacement = review_for(&host, "Version two, edited.").await;
     assert_eq!((original["stale"].clone(), original["changes"][0]["current_revision"].clone()), (json!(false), json!(1)));
+    assert_eq!((original["origin"].clone(), original["session_id"].clone()), (json!("agent_authored"), json!(draft)), "{original}");
     approve(&host, &replacement).await;
 
     // The superseded draft is stale: approval is refused and the operator rejects it.

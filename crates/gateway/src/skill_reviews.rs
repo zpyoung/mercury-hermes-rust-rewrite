@@ -65,18 +65,22 @@ impl Shared {
                 "skill.review.list" => render(store.pending_review_states().map(|reviews| {
                     let reviews: Vec<_> = reviews
                         .into_iter()
-                        .map(|(review, stale)| {
+                        .map(|(review, state)| {
                             let mut row = json!(review);
-                            row["stale"] = json!(stale);
+                            row["stale"] = json!(state.stale);
+                            row["origin"] = json!(state.origin);
+                            row["session_id"] = json!(state.session_id);
                             row
                         })
                         .collect();
                     json!({"reviews":reviews})
                 })),
                 "skill.review.get" => render(
-                    store.review_against_current(required_string(&params, "proposal_id")?).map(|(review, stale, current)| {
+                    store.review_against_current(required_string(&params, "proposal_id")?).map(|(review, state, current)| {
                         let mut value = json!(review);
-                        value["stale"] = json!(stale);
+                        value["stale"] = json!(state.stale);
+                        value["origin"] = json!(state.origin);
+                        value["session_id"] = json!(state.session_id);
                         if let Some(changes) = value["changes"].as_array_mut() {
                             for change in changes {
                                 let revision = change["name"].as_str().and_then(|name| current.get(name).copied().flatten());
