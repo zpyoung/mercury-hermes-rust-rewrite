@@ -300,23 +300,44 @@ async fn ungranted_model_requests_are_refused_before_they_are_sent() {
 }
 
 #[tokio::test]
-async fn a_granted_turn_cannot_reach_another_provider() {
+async fn a_granted_turn_cannot_reach_another_provider_or_wrong_wire() {
     let other = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = other.local_addr().unwrap();
     let posted = Arc::new(Mutex::new(0usize));
     let counter = posted.clone();
     let server = tokio::spawn(async move {
-        let router = Router::new().route("/v1/messages", post(move || {
-            *counter.lock().unwrap() += 1;
-            async { text("unmetered") }
-        }));
+        let router = Router::new()
+            .route("/v1/messages", post({
+                let counter = counter.clone();
+                move || {
+                    *counter.lock().unwrap() += 1;
+                    async { text("unmetered") }
+                }
+            }))
+            .route("/v1/chat/completions", post({
+                let counter = counter.clone();
+                move || {
+                    *counter.lock().unwrap() += 1;
+                    async { text("unmetered") }
+                }
+            }))
+            .route("/v1/responses", post(move || {
+                *counter.lock().unwrap() += 1;
+                async { text("unmetered") }
+            }));
         axum::serve(other, router).await.unwrap();
     });
-    let direct = Chat::at(&format!("http://{address}/v1/messages"));
-    let mut session = direct.session();
-    let (status, _) = direct.turn(&mut session, "direct-provider", Some(grant("grant-direct-0123456789", "adm-direct"))).await;
-    let Status::Failed(reason) = status else { panic!("a granted turn reached another provider: {status:?}") };
-    assert!(reason.contains("spend_route_refused"), "{reason}");
+    for url in [
+        format!("http://{address}/v1/messages"),
+        relay().url.replace("/v1/messages", "/v1/chat/completions"),
+        relay().url.replace("/v1/messages", "/v1/responses"),
+    ] {
+        let direct = Chat::at(&url);
+        let mut session = direct.session();
+        let (status, _) = direct.turn(&mut session, "direct-provider", Some(grant("grant-direct-0123456789", "adm-direct"))).await;
+        let Status::Failed(reason) = status else { panic!("{url}: a granted turn reached another provider: {status:?}") };
+        assert!(reason.contains("spend_route_refused"), "{url}: {reason}");
+    }
     assert_eq!(*posted.lock().unwrap(), 0, "the other provider received a model request");
     server.abort();
 }

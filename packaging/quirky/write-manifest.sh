@@ -43,7 +43,7 @@ jq -n -S \
       target: $target,
       rust: {rustc: $rustc, cargo: $cargo},
       profile: "release",
-      features: ($features | split(",") + ["reliquary"] | unique),
+      features: ($features | split(",") + ["reliquary", "quirky-native-providers-v1"] | unique),
       buildCommand: $command,
       sourceDateEpoch: ($epoch | tonumber),
       cargoLockSha256: $lock,

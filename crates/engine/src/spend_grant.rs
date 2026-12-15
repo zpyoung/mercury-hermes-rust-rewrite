@@ -1,11 +1,12 @@
-//! Per-call spend attribution for Quirky's loopback Messages relay (`quirky-spend-grant-v1`).
+//! Per-call spend attribution for Quirky's loopback relay (`quirky-spend-grant-v1`).
 //!
 //! In hard-budget mode the host gives each native admission an opaque spending grant. The grant
 //! lives only in memory, bound to that admission, and reaches exactly one place: the headers of
-//! the Messages requests that the admission's own turn, its compaction and its delegated children
-//! send to the relay the gateway was launched with. The relay reserves and settles each call
-//! against the host's limits. Every other model request in a hard-budget process, and any granted
-//! request aimed anywhere else, is refused before it is sent, so no internal route can borrow a
+//! the native model requests (`/v1/messages`, `/v1/chat/completions`, or `/v1/responses`) that the
+//! admission's own turn, its compaction and its delegated children send to the relay the gateway
+//! was launched with. The relay reserves and settles each call against the host's limits. Every
+//! other model request in a hard-budget process, and any granted request aimed anywhere else or
+//! using another wire protocol, is refused before it is sent, so no internal route can borrow a
 //! grant or reach a paid provider unmetered.
 use anyhow::{Result, ensure};
 use std::{
@@ -16,6 +17,9 @@ use reqwest::Url;
 
 /// The wire extension name `runtime.describe` lists in `capabilities`.
 pub const EXTENSION: &str = "quirky-spend-grant-v1";
+/// The wire capability `runtime.describe` lists when native Messages, Chat Completions and
+/// Responses relays are supported under hard grants.
+pub const NATIVE_PROVIDERS_EXTENSION: &str = "quirky-native-providers-v1";
 /// Call kinds a relay can see in `x-quirky-call-kind`, in a stable order.
 pub const CALL_KINDS: [&str; 3] = ["turn", "compaction", "delegate"];
 /// Work that never carries a grant. In hard-budget mode its model requests are refused locally.
@@ -68,10 +72,11 @@ impl std::fmt::Debug for SpendGrant {
     }
 }
 
-/// The exact Messages endpoint of the host's loopback relay: plain HTTP to a loopback IP literal
-/// with an explicit port, ending in `/messages`. The provider's endpoint must equal it.
+/// The exact native endpoint of the host's loopback relay: plain HTTP to a loopback IP literal
+/// with an explicit port, ending in `/v1/messages`, `/v1/chat/completions` or `/v1/responses`.
+/// The provider's endpoint and protocol must match it.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Relay(Url);
+pub struct Relay(Url, crate::provider::Protocol);
 
 impl Relay {
     pub fn parse(raw: &str) -> Result<Self> {
@@ -87,16 +92,31 @@ impl Relay {
             url.username().is_empty() && url.password().is_none() && url.query().is_none() && url.fragment().is_none(),
             "The spend relay URL must not carry credentials, a query or a fragment"
         );
-        ensure!(url.path().ends_with("/messages"), "The spend relay URL must be its Messages endpoint, ending in /messages");
-        Ok(Self(url))
+        let protocol = if url.path().ends_with("/v1/messages") {
+            crate::provider::Protocol::Anthropic
+        } else if url.path().ends_with("/v1/chat/completions") {
+            crate::provider::Protocol::OpenAi
+        } else if url.path().ends_with("/v1/responses") {
+            crate::provider::Protocol::Responses
+        } else {
+            anyhow::bail!(
+                "The spend relay URL must end in /v1/messages, /v1/chat/completions or /v1/responses"
+            );
+        };
+        Ok(Self(url, protocol))
     }
 
     pub fn as_str(&self) -> &str {
         self.0.as_str()
     }
 
-    fn admits(&self, endpoint: &Url) -> bool {
-        endpoint == &self.0
+    #[cfg(test)]
+    pub(crate) fn protocol(&self) -> crate::provider::Protocol {
+        self.1
+    }
+
+    fn admits(&self, endpoint: &Url, protocol: crate::provider::Protocol) -> bool {
+        endpoint == &self.0 && self.1 == protocol
     }
 }
 
@@ -248,7 +268,7 @@ impl std::fmt::Display for Refusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::GrantRequired => f.write_str("spend_grant_required: this model request has no spending grant"),
-            Self::Route => f.write_str("spend_route_refused: a granted model request may go only to the spend relay's Messages endpoint"),
+            Self::Route => f.write_str("spend_route_refused: a granted model request may go only to the spend relay on its matching native protocol"),
             Self::ParentMissing => f.write_str("spend_grant_required: a delegated call has no parent call"),
             Self::Refused(code) => write!(f, "spend_refused: {code}"),
             Self::Randomness => f.write_str("spend_grant_required: could not allocate a call identifier"),
@@ -298,12 +318,27 @@ impl Call {
 
 /// Decide whether the model request about to go to `endpoint` may be sent, and with what grant.
 /// `Ok(None)` is an ordinary request outside hard-budget mode, sent exactly as upstream sends it.
-pub(crate) fn authorize(endpoint: &Url, messages_wire: bool) -> std::result::Result<Option<Call>, Refusal> {
-    decide(hard_budget(), current().as_deref(), CALL.try_with(|kind| *kind).ok(), endpoint, messages_wire)
+pub(crate) fn authorize(
+    endpoint: &Url,
+    protocol: crate::provider::Protocol,
+) -> std::result::Result<Option<Call>, Refusal> {
+    decide(
+        hard_budget(),
+        HARD_BUDGET.get(),
+        current().as_deref(),
+        CALL.try_with(|kind| *kind).ok(),
+        endpoint,
+        protocol,
+    )
 }
 
 fn decide(
-    hard: bool, scope: Option<&Scope>, kind: Option<CallKind>, endpoint: &Url, messages_wire: bool,
+    hard: bool,
+    enforced: Option<&Relay>,
+    scope: Option<&Scope>,
+    kind: Option<CallKind>,
+    endpoint: &Url,
+    protocol: crate::provider::Protocol,
 ) -> std::result::Result<Option<Call>, Refusal> {
     let Some(scope) = scope else {
         return if hard { Err(Refusal::GrantRequired) } else { Ok(None) };
@@ -314,7 +349,9 @@ fn decide(
     if let Some(code) = admission.refusal() {
         return Err(Refusal::Refused(code));
     }
-    if !messages_wire || !admission.relay.admits(endpoint) {
+    if !admission.relay.admits(endpoint, protocol)
+        || enforced.is_some_and(|relay| !relay.admits(endpoint, protocol))
+    {
         return Err(Refusal::Route);
     }
     let parent_call = match kind {

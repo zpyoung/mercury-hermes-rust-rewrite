@@ -39,7 +39,7 @@ A refused RPC fails with code `4001`, `data.reason` `unsupported_capability` and
  "unsupported_capabilities":["python_plugins","python_memory","python_cron_scripts","python_host_discovery","plugin_auto_update","plugin_catalog","python_execution","reliquary_memory","unmetered_skill_drafting"],
  "authorization":{"contract":"execution-policy-v1","supported_versions":[1],"required":true,
    "methods":["session.policy.bind","session.policy.get","session.policy.revoke"]},
- "protocol":"hermes-gateway-v1","version":"0.3.0"}
+ "protocol":"hermes-gateway-v1","version":"0.3.1"}
 ```
 
 `authorization` is the same object `runtime.describe` reports at its top level. In a managed binary `required` is always true. `supported_versions` lists only policy versions every launch path enforces; the manifest copies it, and the artifact is eligible for signing only while it is `[1]` and `required` is true.
@@ -61,7 +61,7 @@ The wire contract and its conformance vectors are in [the gateway README](../cra
 
 ### Hard spending budgets
 
-A managed gateway can bound every model request with the host's spending limits. Quirky sets `HERMES_RUST_BASE_URL` to its loopback Messages relay, `HERMES_RUST_API_KEY` to the route token the relay accepts, and `QUIRKY_SPEND_RELAY` to the same URL as the base. The gateway then reports `"budget":{"contract":"quirky-spend-grant-v1","mode":"hard",...}` in `runtime.describe`, takes a `spend_grant` on each `prompt.submit` from the host, and sends model requests only to the relay, each carrying its admission's grant. A set `QUIRKY_SPEND_RELAY` that isn't a loopback HTTP Messages URL equal to the base stops startup. Without it the budget is `off` and the gateway runs as before, which is how the packaged smoke runs. The contract, its refusals and its headers are in [the gateway README](../crates/gateway/README.md#hard-spending-budgets), and [`quirky-spend-grant-v1.json`](../crates/gateway/tests/fixtures/quirky-spend-grant-v1.json) is the fixture both sides test against.
+A managed gateway can bound every model request with the host's spending limits. Quirky sets `HERMES_RUST_BASE_URL` to its loopback relay (`/v1/messages`, `/v1/chat/completions`, or `/v1/responses`), `HERMES_RUST_API_KEY` to the route token the relay accepts, and `QUIRKY_SPEND_RELAY` to the same URL as the base. The gateway advertises `quirky-spend-grant-v1` and `quirky-native-providers-v1` in `runtime.describe.capabilities` (and `write-manifest.sh` includes `quirky-native-providers-v1` in `features`), reports `"budget":{"contract":"quirky-spend-grant-v1","mode":"hard",...}` in `runtime.describe`, takes a `spend_grant` on each `prompt.submit` from the host, and sends model requests only to the relay on the matching native protocol, each carrying its admission's grant. A set `QUIRKY_SPEND_RELAY` that isn't a loopback HTTP native relay URL (`/v1/messages`, `/v1/chat/completions`, or `/v1/responses`) equal to the base (or paired with a non-default provider kind) stops startup. Without it the budget is `off` and the gateway runs as before, which is how the packaged smoke runs. The contract, its refusals and its headers are in [the gateway README](../crates/gateway/README.md#hard-spending-budgets), and [`quirky-spend-grant-v1.json`](../crates/gateway/tests/fixtures/quirky-spend-grant-v1.json) is the fixture both sides test against.
 
 ## Build the unsigned artifact
 
