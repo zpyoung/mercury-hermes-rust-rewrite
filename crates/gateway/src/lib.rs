@@ -545,8 +545,15 @@ impl Gateway {
         #[cfg(test)]
         let budget_managed = budget_managed || config.spend_budget_for_tests;
         let budget = spend_budget::launch(budget_managed, config.spend_relay.as_deref(), &provider_config.base_url)?;
-        if hermes_engine::managed::MANAGED && let Some(relay) = budget.as_ref().and_then(spend_budget::Budget::hard) {
-            hermes_engine::spend_grant::enforce(relay.clone())?;
+        if let Some(relay) = budget.as_ref().and_then(spend_budget::Budget::hard) {
+            ensure!(
+                provider_config.kind.is_auto(),
+                "{} requires the default provider kind",
+                spend_budget::RELAY_ENV
+            );
+            if hermes_engine::managed::MANAGED {
+                hermes_engine::spend_grant::enforce(relay.clone())?;
+            }
         }
         let authority_epoch = owner::advance_authority_epoch(library.root())?;
         let provider = Arc::new(StdMutex::new(provider::ProviderState {

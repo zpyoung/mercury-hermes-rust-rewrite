@@ -455,6 +455,16 @@ fn endpoint_detection_preserves_explicit_paths_and_supports_ipv6_loopback() {
             "http://localhost:1234/v1/chat/completions",
         ),
         (
+            "http://127.0.0.1:4100/r/0123abcd/v1/responses",
+            Protocol::Responses,
+            "http://127.0.0.1:4100/r/0123abcd/v1/responses",
+        ),
+        (
+            "http://[::1]:8080/v1/responses",
+            Protocol::Responses,
+            "http://[::1]:8080/v1/responses",
+        ),
+        (
             crate::portal::INFERENCE,
             Protocol::OpenAi,
             "https://inference-api.nousresearch.com/v1/chat/completions",
@@ -466,6 +476,30 @@ fn endpoint_detection_preserves_explicit_paths_and_supports_ipv6_loopback() {
         let actual = config.endpoint().unwrap();
         assert_eq!(actual.0, protocol);
         assert_eq!(actual.1.as_str(), endpoint);
+    }
+}
+
+#[test]
+fn relay_routes_retain_messages_x_api_key_and_bearer_on_openai_wires() {
+    for (url, expected_protocol, expected_header, expected_value) in [
+        ("http://127.0.0.1:4100/r/0123/v1/messages", Protocol::Anthropic, "x-api-key", "route-token-1"),
+        ("http://127.0.0.1:4100/r/0123/v1/chat/completions", Protocol::OpenAi, "authorization", "Bearer route-token-1"),
+        ("http://127.0.0.1:4100/r/0123/v1/responses", Protocol::Responses, "authorization", "Bearer route-token-1"),
+    ] {
+        let provider = Provider::new(Config {
+            api_key: "route-token-1".into(),
+            ..config(url)
+        }).unwrap();
+        assert_eq!(provider.protocol, expected_protocol);
+        assert_eq!(provider.endpoint.as_str(), url);
+        let request = provider.post(provider.endpoint(), &json!({}), "text/event-stream", "route-token-1").build().unwrap();
+        assert_eq!(request.headers().get(expected_header).and_then(|v| v.to_str().ok()), Some(expected_value));
+        if expected_protocol == Protocol::Anthropic {
+            assert_eq!(request.headers().get("anthropic-version").and_then(|v| v.to_str().ok()), Some("2023-06-01"));
+            assert!(!request.headers().contains_key("authorization"));
+        } else {
+            assert!(!request.headers().contains_key("x-api-key"));
+        }
     }
 }
 

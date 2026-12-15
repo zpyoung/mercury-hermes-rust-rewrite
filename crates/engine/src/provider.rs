@@ -413,6 +413,8 @@ impl Config {
         let protocol = if url.host_str() == Some("api.anthropic.com") || path.ends_with("/messages")
         {
             Protocol::Anthropic
+        } else if path.ends_with("/responses") {
+            Protocol::Responses
         } else {
             Protocol::OpenAi
         };
@@ -2467,7 +2469,7 @@ impl Provider {
                 && body["model"].as_str() == Some(self.config.model.trim()),
             "The model request differs from its bound provider route"
         );
-        let call = crate::spend_grant::authorize(endpoint, self.protocol == Protocol::Anthropic)
+        let call = crate::spend_grant::authorize(endpoint, self.protocol)
             .map_err(ProviderFailure::spend)?;
         let mut credential = match &self.renew {
             Some(renew) => renew().await.map_err(|error| ProviderFailure::new(

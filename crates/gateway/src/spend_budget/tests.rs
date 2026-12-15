@@ -46,28 +46,58 @@ fn messages_reply(text: &str) -> Response {
     ([(header::CONTENT_TYPE, "text/event-stream")], body).into_response()
 }
 
-async fn relay(State(fixture): State<RelayFixture>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
+fn chat_reply(text: &str) -> Response {
+    let body = format!(
+        "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+        json!({"choices":[{"index":0,"delta":{"content":text},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":2}}),
+        json!({"choices":[]}),
+    );
+    ([(header::CONTENT_TYPE, "text/event-stream")], body).into_response()
+}
+
+fn responses_reply(text: &str) -> Response {
+    let body = format!(
+        "data: {}\n\ndata: {}\n\n",
+        json!({"type":"response.output_text.delta","delta":text}),
+        json!({"type":"response.completed","response":{"usage":{"input_tokens":4,"output_tokens":2},"output":[]}}),
+    );
+    ([(header::CONTENT_TYPE, "text/event-stream")], body).into_response()
+}
+
+async fn relay(State(fixture): State<RelayFixture>, uri: axum::http::Uri, headers: HeaderMap, Json(body): Json<Value>) -> Response {
     let granted = headers.contains_key("x-quirky-spend-grant");
     let headers = headers.iter()
         .map(|(name, value)| (name.as_str().to_owned(), value.to_str().unwrap_or_default().to_owned()))
         .collect();
-    let newest = body["messages"].as_array().and_then(|messages| messages.last()).map(|message| message["content"].to_string());
+    let newest = body["messages"].as_array().and_then(|messages| messages.last()).map(|message| message["content"].to_string())
+        .or_else(|| body["input"].as_array().and_then(|input| input.last()).map(|item| item["content"].to_string()));
     let hold = granted && newest.is_some_and(|content| content.contains("[hold]"));
     lock(&fixture.seen).push((headers, body));
     if hold {
         fixture.held.notify_one();
         fixture.release.notified().await;
     }
-    messages_reply("Relayed.")
+    if uri.path().ends_with("/v1/chat/completions") {
+        chat_reply("Relayed chat.")
+    } else if uri.path().ends_with("/v1/responses") {
+        responses_reply("Relayed responses.")
+    } else {
+        messages_reply("Relayed.")
+    }
+}
+
+async fn start_relay_on(suffix: &str) -> (String, RelayFixture, JoinHandle<()>) {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let route = format!("/r/0123456789abcdef0123456789abcdef{suffix}");
+    let url = format!("http://{}{route}", listener.local_addr().unwrap());
+    let fixture = RelayFixture::default();
+    let router = Router::new().route(&route, post(relay)).with_state(fixture.clone());
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    (url, fixture, server)
 }
 
 async fn start_relay() -> (String, RelayFixture, JoinHandle<()>) {
-    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-    let url = format!("http://{}/r/0123456789abcdef0123456789abcdef/v1/messages", listener.local_addr().unwrap());
-    let fixture = RelayFixture::default();
-    let router = Router::new().route("/r/0123456789abcdef0123456789abcdef/v1/messages", post(relay)).with_state(fixture.clone());
-    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-    (url, fixture, server)
+    start_relay_on("/v1/messages").await
 }
 
 async fn start_gateway(home: &Path, relay: &str, managed: bool, hard: bool) -> RunningGateway {
@@ -120,18 +150,38 @@ fn submit(sid: &str, id: &str, text: &str, grant: Option<&str>) -> Value {
 
 #[test]
 fn only_a_managed_build_has_a_budget_and_hard_mode_needs_the_provider_to_be_the_relay() {
+    for relay_url in [
+        "http://127.0.0.1:4100/r/0123/v1/messages",
+        "http://127.0.0.1:4100/r/0123/v1/chat/completions",
+        "http://127.0.0.1:4100/r/0123/v1/responses",
+    ] {
+        assert!(launch(false, Some(relay_url), relay_url).unwrap().is_none(), "a standard build ignores the relay");
+        assert!(launch(false, Some("not a relay"), relay_url).unwrap().is_none());
+        let hard = launch(true, Some(relay_url), &format!(" {relay_url} ")).unwrap().unwrap();
+        assert_eq!(hard.hard().map(Relay::as_str), Some(relay_url));
+    }
     const RELAY: &str = "http://127.0.0.1:4100/r/0123/v1/messages";
-    assert!(launch(false, Some(RELAY), RELAY).unwrap().is_none(), "a standard build ignores the relay");
-    assert!(launch(false, Some("not a relay"), RELAY).unwrap().is_none());
     let off = launch(true, None, "https://api.anthropic.com/v1/messages").unwrap().unwrap();
     assert!(off.hard().is_none());
-    let hard = launch(true, Some(RELAY), &format!(" {RELAY} ")).unwrap().unwrap();
-    assert_eq!(hard.hard().map(Relay::as_str), Some(RELAY));
-    let invalid = launch(true, Some("https://127.0.0.1:4100/v1/messages"), RELAY).err().unwrap();
-    assert!(format!("{invalid:#}").contains("QUIRKY_SPEND_RELAY is not a valid spend relay"), "{invalid:#}");
-    for provider in ["http://127.0.0.1:4101/r/0123/v1/messages", "https://api.anthropic.com/v1/messages"] {
+    for bad_relay in [
+        "https://127.0.0.1:4100/v1/messages",
+        "http://127.0.0.1:4100/r/0123/messages",
+        "http://127.0.0.1:4100/r/0123/chat/completions",
+        "http://127.0.0.1:4100/r/0123/responses",
+        "http://127.0.0.1:4100/r/0123/v1/responses/",
+    ] {
+        let invalid = launch(true, Some(bad_relay), bad_relay).err().unwrap();
+        assert!(format!("{invalid:#}").contains("QUIRKY_SPEND_RELAY is not a valid spend relay"), "{bad_relay}: {invalid:#}");
+    }
+    for provider in [
+        "http://127.0.0.1:4101/r/0123/v1/messages",
+        "http://127.0.0.1:4100/r/0123/v1/chat/completions",
+        "http://127.0.0.1:4100/r/0123/v1/responses",
+        "http://127.0.0.1:4100/r/0123/v1/messages/",
+        "https://api.anthropic.com/v1/messages",
+    ] {
         let elsewhere = launch(true, Some(RELAY), provider).err().unwrap();
-        assert!(format!("{elsewhere:#}").contains("must equal the provider base URL"), "{elsewhere:#}");
+        assert!(format!("{elsewhere:#}").contains("must equal the provider base URL"), "{provider}: {elsewhere:#}");
     }
 }
 
@@ -181,6 +231,7 @@ async fn a_standard_gateway_neither_advertises_nor_accepts_a_grant() {
     let (host, events) = peer(true);
     let described = call(&gateway.shared, &host, "runtime.describe", json!({})).await;
     assert!(!described["capabilities"].as_array().unwrap().contains(&json!(grant::EXTENSION)), "{described}");
+    assert!(!described["capabilities"].as_array().unwrap().contains(&json!(grant::NATIVE_PROVIDERS_EXTENSION)), "{described}");
     assert!(described.get("budget").is_none());
     let sid = session(&gateway.shared, &host).await;
     assert_eq!(refused(&gateway.shared, &host, "prompt.submit", submit(&sid, "granted", "Hello.", Some(FIRST))).await,
@@ -201,6 +252,7 @@ async fn a_managed_gateway_without_a_relay_reports_mode_off_and_refuses_grants()
     let (host, events) = peer(true);
     let described = call(&gateway.shared, &host, "runtime.describe", json!({})).await;
     assert!(described["capabilities"].as_array().unwrap().contains(&json!(grant::EXTENSION)), "{described}");
+    assert!(described["capabilities"].as_array().unwrap().contains(&json!(grant::NATIVE_PROVIDERS_EXTENSION)), "{described}");
     assert_eq!(described["budget"]["mode"], "off");
     let sid = session(&gateway.shared, &host).await;
     assert_eq!(refused(&gateway.shared, &host, "prompt.submit", submit(&sid, "granted", "Hello.", Some(FIRST))).await,
@@ -220,6 +272,7 @@ async fn the_host_binds_one_grant_to_each_admission_and_never_rebinds_it() {
     let (host, events) = peer(true);
     let described = call(shared, &host, "runtime.describe", json!({})).await;
     assert!(described["capabilities"].as_array().unwrap().contains(&json!(grant::EXTENSION)), "{described}");
+    assert!(described["capabilities"].as_array().unwrap().contains(&json!(grant::NATIVE_PROVIDERS_EXTENSION)), "{described}");
     assert_eq!(described["budget"]["mode"], "hard");
     let sid = session(shared, &host).await;
 
@@ -307,6 +360,33 @@ async fn new_work_hard_budget_mode_cannot_attribute_is_refused() {
     assert!(off.shared.admit_under_budget(None, true).is_ok(), "mode off refuses nothing");
     off.shutdown().await.unwrap();
     server.abort();
+}
+
+#[tokio::test]
+async fn hard_budget_relays_use_native_chat_and_responses_wires_with_bearer_tokens() {
+    for (suffix, expect_header) in [
+        ("/v1/chat/completions", "authorization"),
+        ("/v1/responses", "authorization"),
+    ] {
+        let (url, relay, server) = start_relay_on(suffix).await;
+        let home = TempDir::new().unwrap();
+        let gateway = start_gateway(home.path(), &url, true, true).await;
+        let shared = &gateway.shared;
+        let (host, events) = peer(true);
+        let sid = session(shared, &host).await;
+        let receipt = call(shared, &host, "prompt.submit", submit(&sid, "sub-native", "Hello native relay.", Some(FIRST))).await;
+        let admission = receipt["admission_id"].as_str().unwrap().to_owned();
+        let done = completed(&events).await;
+        assert_eq!(done["status"], "complete", "{suffix}: {done}");
+        let seen = relay.for_admission(&admission);
+        assert_eq!(seen.len(), 1, "{suffix}: {seen:?}");
+        assert_eq!(seen[0]["x-quirky-spend-grant"], FIRST);
+        assert_eq!(seen[0]["x-quirky-call-kind"], "turn");
+        assert_eq!(seen[0][expect_header], format!("Bearer {ROUTE_TOKEN}"));
+        assert!(!seen[0].contains_key("x-api-key"));
+        gateway.shutdown().await.unwrap();
+        server.abort();
+    }
 }
 
 fn walk(root: &Path) -> Vec<PathBuf> {

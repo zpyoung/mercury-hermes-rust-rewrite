@@ -1,8 +1,9 @@
-//! The managed gateway in hard-budget mode (`quirky-spend-grant-v1`), as Quirky launches it.
+//! The managed gateway in hard-budget mode (`quirky-spend-grant-v1`, `quirky-native-providers-v1`),
+//! as Quirky launches it.
 //!
-//! The provider is a loopback Messages relay fixture at the path Quirky serves, and the launch
-//! environment names it in both `HERMES_RUST_BASE_URL` and `QUIRKY_SPEND_RELAY`. The host is the
-//! private control-socket client. A prompt containing `[refuse]` gets the relay's 403 refusal.
+//! The provider is a loopback relay fixture at the path Quirky serves (`/v1/messages`,
+//! `/v1/chat/completions`, or `/v1/responses`), and the launch environment names it in both
+//! `HERMES_RUST_BASE_URL` and `QUIRKY_SPEND_RELAY`. The host is the private control-socket client.
 //! Run with `cargo test -p hermes-gateway --features quirky-managed --test spend_grant`.
 #![cfg(feature = "quirky-managed")]
 
@@ -37,6 +38,7 @@ use tokio::{
 const FIXTURE: &str = include_str!("fixtures/quirky-spend-grant-v1.json");
 const HOST_KEY: &str = "spend-grant-fixture-host-key-0123456789abcdef";
 const ROUTE_TOKEN: &str = "route-token-fixture-0123456789abcdef";
+const PREFIX: &str = "/r/0123456789abcdef0123456789abcdef";
 const ROUTE: &str = "/r/0123456789abcdef0123456789abcdef/v1/messages";
 const GRANT: &str = "Qm9ndXNHcmFudFRva2VuRm9yVGVzdHNPbmx5MDAwMDA";
 
@@ -67,29 +69,122 @@ fn messages_reply(text: &str) -> Response {
     ([(header::CONTENT_TYPE, "text/event-stream")], body).into_response()
 }
 
-async fn relay(State(seen): State<Seen>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
+fn sse_body(events: Vec<String>) -> Response {
+    let body: String = events.into_iter().map(|line| format!("{line}\n\n")).collect();
+    ([(header::CONTENT_TYPE, "text/event-stream")], body).into_response()
+}
+
+fn chat_text(text: &str) -> Response {
+    sse_body(vec![
+        format!("data: {}", json!({"choices":[{"index":0,"delta":{"content":text},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":3}})),
+        "data: [DONE]".into(),
+    ])
+}
+
+fn chat_tool_with_reasoning(id: &str, name: &str, reasoning: &str) -> Response {
+    sse_body(vec![
+        format!("data: {}", json!({"choices":[{"index":0,"delta":{"reasoning_content":reasoning,"tool_calls":[{"index":0,"id":id,"type":"function","function":{"name":name,"arguments":"{}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":7,"completion_tokens":4}})),
+        "data: [DONE]".into(),
+    ])
+}
+
+fn responses_text(text: &str) -> Response {
+    sse_body(vec![
+        format!("data: {}", json!({"type":"response.output_item.done","output_index":0,"item":{"type":"message","role":"assistant","phase":"final_answer","content":[{"type":"output_text","text":text}]}})),
+        format!("data: {}", json!({"type":"response.completed","response":{"usage":{"input_tokens":8,"output_tokens":3,"input_tokens_details":{"cached_tokens":2}},"output":[{"type":"message","role":"assistant","phase":"final_answer","content":[{"type":"output_text","text":text}]}]}})),
+    ])
+}
+
+fn responses_tool_with_reasoning(id: &str, name: &str, encrypted: &str) -> Response {
+    sse_body(vec![
+        format!("data: {}", json!({"type":"response.output_item.done","output_index":0,"item":{"type":"reasoning","encrypted_content":encrypted}})),
+        format!("data: {}", json!({"type":"response.output_item.done","output_index":1,"item":{"type":"message","role":"assistant","phase":"commentary","content":[{"type":"output_text","text":"Thinking."}]}})),
+        format!("data: {}", json!({"type":"response.output_item.done","output_index":2,"item":{"type":"function_call","call_id":id,"name":name,"arguments":"{}"}})),
+        format!("data: {}", json!({"type":"response.completed","response":{"usage":{"input_tokens":9,"output_tokens":4},"output":[]}})),
+    ])
+}
+
+fn spend_refusal_response() -> Response {
+    let mut refusal: Value = serde_json::from_str::<Value>(FIXTURE).unwrap()["refusal"]["body_example"].clone();
+    refusal["error"]["quirky_spend_refusal"] = json!("limit-reached");
+    (StatusCode::FORBIDDEN, Json(refusal)).into_response()
+}
+
+async fn relay(State(seen): State<Seen>, uri: axum::http::Uri, headers: HeaderMap, Json(body): Json<Value>) -> Response {
     let headers = headers.iter()
         .map(|(name, value)| (name.as_str().to_owned(), value.to_str().unwrap_or_default().to_owned()))
         .collect();
-    let newest = body["messages"].as_array().and_then(|messages| messages.last()).map(|message| message["content"].to_string());
-    seen.lock().unwrap().push((headers, body));
-    if newest.is_some_and(|content| content.contains("[refuse]")) {
-        let refusal: Value = serde_json::from_str::<Value>(FIXTURE).unwrap()["refusal"]["body_example"].clone();
-        let mut refusal = refusal;
-        refusal["error"]["quirky_spend_refusal"] = json!("limit-reached");
-        return (StatusCode::FORBIDDEN, Json(refusal)).into_response();
+    seen.lock().unwrap().push((headers, body.clone()));
+    let path = uri.path();
+    let whole = body.to_string();
+    let newest_message = body["messages"].as_array().and_then(|messages| messages.last()).cloned().unwrap_or(Value::Null);
+    let newest_input = body["input"].as_array().and_then(|input| input.last()).cloned().unwrap_or(Value::Null);
+    let newest_text = if path.ends_with("/v1/responses") {
+        newest_input["content"].to_string()
+    } else {
+        newest_message["content"].to_string()
+    };
+    let answers_tool = if path.ends_with("/v1/responses") {
+        newest_input["type"] == "function_call_output"
+    } else if path.ends_with("/v1/chat/completions") {
+        newest_message["role"] == "tool"
+    } else {
+        newest_message["content"].as_array().into_iter().flatten().any(|part| part["type"] == "tool_result")
+    };
+
+    if whole.contains("You compress the earlier part") {
+        return if path.ends_with("/v1/chat/completions") {
+            chat_text("SUMMARY-OF-EARLIER-TURNS")
+        } else if path.ends_with("/v1/responses") {
+            responses_text("SUMMARY-OF-EARLIER-TURNS")
+        } else {
+            messages_reply("SUMMARY-OF-EARLIER-TURNS")
+        };
     }
-    messages_reply("Relayed.")
+    if newest_text.contains("[refuse]") {
+        return spend_refusal_response();
+    }
+    if newest_text.contains("[overflow]") && !whole.contains("SUMMARY-OF-EARLIER-TURNS") {
+        return (StatusCode::PAYLOAD_TOO_LARGE, Json(json!({"type":"error","error":{"type":"request_too_large","message":"too large"}}))).into_response();
+    }
+    if answers_tool {
+        return if path.ends_with("/v1/chat/completions") {
+            chat_text("Done after tool.")
+        } else if path.ends_with("/v1/responses") {
+            responses_text("Done after tool.")
+        } else {
+            messages_reply("Done after tool.")
+        };
+    }
+    if newest_text.contains("[tool]") {
+        if path.ends_with("/v1/chat/completions") {
+            return chat_tool_with_reasoning("call_chat_1", "get_current_time", "chat-thought-1");
+        } else if path.ends_with("/v1/responses") {
+            return responses_tool_with_reasoning("call_resp_1", "get_current_time", "encrypted-resp-1");
+        }
+    }
+    if path.ends_with("/v1/chat/completions") {
+        chat_text("Relayed chat.")
+    } else if path.ends_with("/v1/responses") {
+        responses_text("Relayed responses.")
+    } else {
+        messages_reply("Relayed.")
+    }
 }
 
 impl Relay {
     async fn start() -> Self {
+        Self::start_on(ROUTE).await
+    }
+
+    async fn start_on(route: &str) -> Self {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-        let url = format!("http://{}{ROUTE}", listener.local_addr().unwrap());
+        let url = format!("http://{}{route}", listener.local_addr().unwrap());
         let seen = Seen::default();
         let state = seen.clone();
+        let route_owned = route.to_owned();
         let task = tokio::spawn(async move {
-            axum::serve(listener, Router::new().route(ROUTE, post(relay)).with_state(state)).await.unwrap();
+            axum::serve(listener, Router::new().route(&route_owned, post(relay)).with_state(state)).await.unwrap();
         });
         Self { url, seen, task }
     }
@@ -202,15 +297,37 @@ impl Host {
         }).await.expect("the turn did not complete")
     }
 
-    /// A session bound to an empty tool policy, which a managed gateway needs before any turn.
-    async fn session(&self, described: &Value, cwd: &Path) -> String {
+    async fn completed_with_usage(&mut self) -> (Value, Vec<Value>) {
+        let mut usages = Vec::new();
+        let payload = timeout(Duration::from_secs(60), async {
+            loop {
+                match self.events.recv().await {
+                    Ok(ClientMessage::Event(event)) if event["type"] == "session.usage" => {
+                        usages.push(event["payload"]["usage"].clone());
+                    }
+                    Ok(ClientMessage::Event(event)) if event["type"] == "message.complete" => return event["payload"].clone(),
+                    Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(error) => panic!("event stream closed: {error}"),
+                }
+            }
+        }).await.expect("the turn did not complete");
+        (payload, usages)
+    }
+
+    /// A session bound to the listed tools, which a managed gateway needs before any turn.
+    async fn session_with_tools(&self, described: &Value, cwd: &Path, tools: Value) -> String {
         let sid = self.ok("session.create", json!({"title":"spend","cwd":cwd})).await["session_id"].as_str().unwrap().to_owned();
         let policy = json!({"version":1,"policy_id":format!("quirky-{sid}"),"revision":1,"actor":"quirky-supervisor",
             "role":"reviewer","profile":described["profile_id"],"session":sid,
-            "gateway_generation":described["authority_epoch"],"tools":[]});
+            "gateway_generation":described["authority_epoch"],"tools":tools});
         let bound = self.ok("session.policy.bind", json!({"session_id":sid,"policy":policy})).await;
         assert_eq!(bound["state"], "active", "{bound}");
         sid
+    }
+
+    /// A session bound to an empty tool policy, which a managed gateway needs before any turn.
+    async fn session(&self, described: &Value, cwd: &Path) -> String {
+        self.session_with_tools(described, cwd, json!([])).await
     }
 }
 
@@ -224,7 +341,9 @@ async fn a_managed_gateway_in_hard_budget_mode_attributes_and_bounds_every_model
     let fixture: Value = serde_json::from_str(FIXTURE).unwrap();
 
     let described = host.ok("runtime.describe", json!({})).await;
-    assert!(described["capabilities"].as_array().unwrap().contains(&fixture["describe"]["capabilities_includes"]), "{described}");
+    let capabilities = described["capabilities"].as_array().unwrap();
+    assert!(capabilities.contains(&fixture["describe"]["capabilities_includes"]), "{described}");
+    assert!(capabilities.contains(&json!("quirky-native-providers-v1")), "{described}");
     let mut budget = fixture["describe"]["budget"].clone();
     budget.as_object_mut().unwrap().remove("mode_values");
     assert_eq!(described["budget"], budget);
@@ -283,17 +402,170 @@ async fn a_managed_gateway_without_a_relay_is_in_mode_off() {
 }
 
 #[tokio::test]
-async fn a_relay_that_is_not_the_provider_or_not_loopback_stops_the_launch() {
+async fn a_relay_that_is_not_the_provider_or_not_loopback_or_wrong_wire_stops_the_launch() {
     let relay = Relay::start().await;
-    let other = relay.url.replacen("/r/0123456789abcdef0123456789abcdef/", "/r/fedcba9876543210fedcba9876543210/", 1);
+    let other_prefix = relay.url.replacen(PREFIX, "/r/fedcba9876543210fedcba9876543210", 1);
+    let chat_wire = relay.url.replacen("/v1/messages", "/v1/chat/completions", 1);
+    let responses_wire = relay.url.replacen("/v1/messages", "/v1/responses", 1);
+    let bare_messages = relay.url.replacen("/v1/messages", "/messages", 1);
+    let trailing_slash = format!("{}/", relay.url);
     for (spend_relay, why) in [
-        (other.as_str(), "must equal the provider base URL"),
+        (other_prefix.as_str(), "must equal the provider base URL"),
+        (chat_wire.as_str(), "must equal the provider base URL"),
+        (responses_wire.as_str(), "must equal the provider base URL"),
+        (bare_messages.as_str(), "is not a valid spend relay"),
+        (trailing_slash.as_str(), "is not a valid spend relay"),
         ("http://localhost:9/v1/messages", "is not a valid spend relay"),
-        ("https://127.0.0.1:9/v1/messages", "is not a valid spend relay"),
+        ("http://localhost:9/v1/chat/completions", "is not a valid spend relay"),
+        ("http://localhost:9/v1/responses", "is not a valid spend relay"),
+        ("https://127.0.0.1:9/v1/responses", "is not a valid spend relay"),
+        ("http://127.0.0.1:9/v1/responses/", "is not a valid spend relay"),
+        ("http://127.0.0.1:9/responses", "is not a valid spend relay"),
+        ("http://127.0.0.1:9/chat/completions", "is not a valid spend relay"),
     ] {
         let home = TempDir::new().unwrap();
         let output = Gateway::refused(home.path(), &relay, spend_relay).await;
         assert!(output.contains(why), "{spend_relay}: {output}");
     }
+    // A non-auto provider kind cannot be paired with QUIRKY_SPEND_RELAY.
+    let chat_relay = Relay::start_on(&format!("{PREFIX}/v1/chat/completions")).await;
+    let home = TempDir::new().unwrap();
+    let mut proc_cmd = command(home.path(), &chat_relay, Some(&chat_relay.url));
+    proc_cmd.env("HERMES_RUST_PROVIDER_KIND", "opencode_go");
+    let mut child = proc_cmd.spawn().unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(format!("{HOST_KEY}\n").as_bytes()).await.unwrap();
+    drop(stdin);
+    let output = timeout(Duration::from_secs(60), child.wait_with_output()).await.unwrap().unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("default provider kind"), "{stderr}");
     assert!(relay.requests().is_empty());
+    assert!(chat_relay.requests().is_empty());
+}
+
+#[tokio::test]
+async fn managed_gateway_supports_chat_completions_relay_with_tools_reasoning_usage_compaction_and_refusal() {
+    let route = format!("{PREFIX}/v1/chat/completions");
+    let relay = Relay::start_on(&route).await;
+    let home = TempDir::new().unwrap();
+    let work = TempDir::new().unwrap();
+    let gateway = Gateway::start(home.path(), &relay, Some(&relay.url)).await;
+    let mut host = gateway.host().await;
+    let described = host.ok("runtime.describe", json!({})).await;
+    assert!(described["capabilities"].as_array().unwrap().contains(&json!("quirky-native-providers-v1")), "{described}");
+
+    let sid = host.session_with_tools(&described, work.path(), json!([{"name":"get_current_time","source":"builtin"}])).await;
+    let tool_receipt = host.ok("prompt.submit", json!({"session_id":sid,"submission_id":"chat-tool-1","text":"[tool] check time","spend_grant":GRANT})).await;
+    let tool_adm = tool_receipt["admission_id"].as_str().unwrap().to_owned();
+    let (done, usages) = host.completed_with_usage().await;
+    assert_eq!(done["status"], "complete", "{done}");
+    assert_eq!(done["text"], "Done after tool.");
+    assert!(!usages.is_empty(), "expected stream usage events");
+
+    let reqs: Vec<_> = relay.requests().into_iter()
+        .filter(|(headers, _)| headers.get("x-quirky-admission") == Some(&tool_adm))
+        .collect();
+    assert_eq!(reqs.len(), 2, "{reqs:#?}");
+    for (headers, body) in &reqs {
+        assert_eq!(headers["authorization"], format!("Bearer {ROUTE_TOKEN}"));
+        assert!(!headers.contains_key("x-api-key"));
+        assert_eq!(headers["x-quirky-spend-grant"], GRANT);
+        assert_eq!(headers["x-quirky-call-kind"], "turn");
+        assert!(!body.to_string().contains(GRANT));
+    }
+    let assistant_msg = reqs[1].1["messages"].as_array().unwrap().iter().find(|m| m["role"] == "assistant").unwrap();
+    assert_eq!(assistant_msg["reasoning_content"], "chat-thought-1");
+    assert_eq!(assistant_msg["tool_calls"][0]["id"], "call_chat_1");
+
+    // Compaction attributes as compaction and retries as a new turn call.
+    let big = "earlier context ".repeat(500);
+    for index in 0..3 {
+        host.ok("prompt.submit", json!({"session_id":sid,"submission_id":format!("chat-pad-{index}"),"text":format!("pad {index}: {big}"),"spend_grant":GRANT})).await;
+        assert_eq!(host.completed().await["status"], "complete");
+    }
+    let overflow_receipt = host.ok("prompt.submit", json!({"session_id":sid,"submission_id":"chat-overflow","text":"[overflow] continue","spend_grant":GRANT})).await;
+    let overflow_adm = overflow_receipt["admission_id"].as_str().unwrap().to_owned();
+    assert_eq!(host.completed().await["status"], "complete");
+    let overflow_reqs: Vec<_> = relay.requests().into_iter()
+        .filter(|(headers, _)| headers.get("x-quirky-admission") == Some(&overflow_adm))
+        .collect();
+    assert!(overflow_reqs.iter().any(|(h, _)| h["x-quirky-call-kind"] == "compaction"), "{overflow_reqs:#?}");
+    let turn_ids: Vec<_> = overflow_reqs.iter().filter(|(h, _)| h["x-quirky-call-kind"] == "turn")
+        .map(|(h, _)| h["x-quirky-call-id"].as_str()).collect();
+    assert!(turn_ids.len() >= 2 && turn_ids.first() != turn_ids.last());
+
+    // 403 spend refusal ends the admission without retry.
+    let refused = host.ok("prompt.submit", json!({"session_id":sid,"submission_id":"chat-refuse","text":"[refuse] stop","spend_grant":GRANT})).await;
+    let failed = host.completed().await;
+    assert!(failed.to_string().contains("spend_refused: limit-reached"), "{failed}");
+    let refused_count = relay.requests().iter()
+        .filter(|(h, _)| h.get("x-quirky-admission") == refused["admission_id"].as_str().map(str::to_owned).as_ref())
+        .count();
+    assert_eq!(refused_count, 1);
+    gateway.stop().await;
+}
+
+#[tokio::test]
+async fn managed_gateway_supports_responses_relay_with_tools_reasoning_usage_compaction_and_refusal() {
+    let route = format!("{PREFIX}/v1/responses");
+    let relay = Relay::start_on(&route).await;
+    let home = TempDir::new().unwrap();
+    let work = TempDir::new().unwrap();
+    let gateway = Gateway::start(home.path(), &relay, Some(&relay.url)).await;
+    let mut host = gateway.host().await;
+    let described = host.ok("runtime.describe", json!({})).await;
+    assert!(described["capabilities"].as_array().unwrap().contains(&json!("quirky-native-providers-v1")), "{described}");
+
+    let sid = host.session_with_tools(&described, work.path(), json!([{"name":"get_current_time","source":"builtin"}])).await;
+    let tool_receipt = host.ok("prompt.submit", json!({"session_id":sid,"submission_id":"resp-tool-1","text":"[tool] check time","spend_grant":GRANT})).await;
+    let tool_adm = tool_receipt["admission_id"].as_str().unwrap().to_owned();
+    let (done, usages) = host.completed_with_usage().await;
+    assert_eq!(done["status"], "complete", "{done}");
+    assert!(done["text"].as_str().unwrap_or_default().contains("Done after tool."), "{done}");
+    assert!(!usages.is_empty(), "expected stream usage events");
+
+    let reqs: Vec<_> = relay.requests().into_iter()
+        .filter(|(headers, _)| headers.get("x-quirky-admission") == Some(&tool_adm))
+        .collect();
+    assert_eq!(reqs.len(), 2, "{reqs:#?}");
+    for (headers, body) in &reqs {
+        assert_eq!(headers["authorization"], format!("Bearer {ROUTE_TOKEN}"));
+        assert!(!headers.contains_key("x-api-key"));
+        assert_eq!(headers["x-quirky-spend-grant"], GRANT);
+        assert_eq!(headers["x-quirky-call-kind"], "turn");
+        assert!(!body.to_string().contains(GRANT));
+    }
+    let input = reqs[1].1["input"].as_array().unwrap();
+    assert!(input.iter().any(|item| item["type"] == "reasoning" && item["encrypted_content"] == "encrypted-resp-1"), "{input:#?}");
+    assert!(input.iter().any(|item| item["type"] == "message" && item["phase"] == "commentary"), "{input:#?}");
+    assert!(input.iter().any(|item| item["type"] == "function_call" && item["call_id"] == "call_resp_1"), "{input:#?}");
+    assert!(input.iter().any(|item| item["type"] == "function_call_output" && item["call_id"] == "call_resp_1"), "{input:#?}");
+
+    // Compaction attributes as compaction and retries as a new turn call.
+    let big = "earlier context ".repeat(500);
+    for index in 0..3 {
+        host.ok("prompt.submit", json!({"session_id":sid,"submission_id":format!("resp-pad-{index}"),"text":format!("pad {index}: {big}"),"spend_grant":GRANT})).await;
+        assert_eq!(host.completed().await["status"], "complete");
+    }
+    let overflow_receipt = host.ok("prompt.submit", json!({"session_id":sid,"submission_id":"resp-overflow","text":"[overflow] continue","spend_grant":GRANT})).await;
+    let overflow_adm = overflow_receipt["admission_id"].as_str().unwrap().to_owned();
+    assert_eq!(host.completed().await["status"], "complete");
+    let overflow_reqs: Vec<_> = relay.requests().into_iter()
+        .filter(|(headers, _)| headers.get("x-quirky-admission") == Some(&overflow_adm))
+        .collect();
+    assert!(overflow_reqs.iter().any(|(h, _)| h["x-quirky-call-kind"] == "compaction"), "{overflow_reqs:#?}");
+    let turn_ids: Vec<_> = overflow_reqs.iter().filter(|(h, _)| h["x-quirky-call-kind"] == "turn")
+        .map(|(h, _)| h["x-quirky-call-id"].as_str()).collect();
+    assert!(turn_ids.len() >= 2 && turn_ids.first() != turn_ids.last());
+
+    // 403 spend refusal ends the admission without retry.
+    let refused = host.ok("prompt.submit", json!({"session_id":sid,"submission_id":"resp-refuse","text":"[refuse] stop","spend_grant":GRANT})).await;
+    let failed = host.completed().await;
+    assert!(failed.to_string().contains("spend_refused: limit-reached"), "{failed}");
+    let refused_count = relay.requests().iter()
+        .filter(|(h, _)| h.get("x-quirky-admission") == refused["admission_id"].as_str().map(str::to_owned).as_ref())
+        .count();
+    assert_eq!(refused_count, 1);
+    gateway.stop().await;
 }

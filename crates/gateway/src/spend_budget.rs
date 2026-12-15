@@ -1,16 +1,17 @@
 //! Hard spending budgets for native admissions (`quirky-spend-grant-v1`), managed builds only.
 //!
-//! A managed gateway launched with `QUIRKY_SPEND_RELAY` equal to its provider's Messages URL runs
-//! in hard-budget mode: the host's private client gives each `prompt.submit` an opaque spending
-//! grant, the gateway binds it in memory to the admission it creates, and the engine sends it only
-//! to that relay on the admission's own model calls. No other caller may supply a grant, no
-//! admission is rebound to another one, and work without a grant runs no model request. Grants
+//! A managed gateway launched with `QUIRKY_SPEND_RELAY` equal to its provider's native relay URL
+//! (`/v1/messages`, `/v1/chat/completions`, or `/v1/responses`) runs in hard-budget mode: the
+//! host's private client gives each `prompt.submit` an opaque spending grant, the gateway binds it
+//! in memory to the admission it creates, and the engine sends it only to that relay on the
+//! matching native wire for the admission's own model calls. No other caller may supply a grant,
+//! no admission is rebound to another one, and work without a grant runs no model request. Grants
 //! never reach a receipt, transcript, event, log or export, and a restart forgets them, so a
 //! recovered or still-queued admission fails closed until the host submits new work.
 use super::*;
 use hermes_engine::spend_grant::{self as grant, Admission, Relay, SpendGrant, TurnGrant};
 
-/// The environment variable a managed launcher sets to the relay's Messages URL.
+/// The environment variable a managed launcher sets to the relay's native endpoint URL.
 pub(crate) const RELAY_ENV: &str = "QUIRKY_SPEND_RELAY";
 /// The only version of the contract this build implements.
 const VERSION: u32 = 1;
@@ -88,11 +89,13 @@ impl Budget {
 }
 
 impl Shared {
-    /// The capabilities `runtime.describe` lists: this contract only where a budget exists.
+    /// The capabilities `runtime.describe` lists: budget and native provider contracts only where
+    /// a budget exists.
     pub(crate) fn runtime_capabilities(&self) -> Vec<&'static str> {
         let mut capabilities = RUNTIME_CAPABILITIES.to_vec();
         if self.budget.is_some() {
             capabilities.push(grant::EXTENSION);
+            capabilities.push(grant::NATIVE_PROVIDERS_EXTENSION);
         }
         capabilities
     }
